@@ -568,7 +568,7 @@ if [[ ! -s "${WEB_ROOT}/index.html" ]]; then
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>LinkBench — 线路延迟与连通性测速</title>
+<title>68speetest.com — 节点连通性与延迟测速基准</title>
 <style>
   :root {
     --lb-bg: #f6f4ef;
@@ -880,8 +880,8 @@ if [[ ! -s "${WEB_ROOT}/index.html" ]]; then
   <div class="lb-wrap">
     <nav class="lb-nav">
       <div class="lb-mark">
-        <span class="lb-monogram">LB</span>
-        <span class="lb-mark-name">LinkBench 测速基准</span>
+        <span class="lb-monogram">68</span>
+        <span class="lb-mark-name">68speetest.com 测速基准</span>
       </div>
       <div class="lb-live-tag"><i></i> 节点在线 · 低负载探测已就绪</div>
     </nav>
@@ -889,7 +889,7 @@ if [[ ! -s "${WEB_ROOT}/index.html" ]]; then
     <main class="lb-panel">
       <section class="lb-hero">
         <div>
-          <h1>线路响应与稳定度测速</h1>
+          <h1>68SpeeTest 线路响应与稳定度测速</h1>
           <p class="lb-hero-sub" id="lbTargetInfo">测速节点：正在解析...</p>
         </div>
         <div class="lb-cta-group">
@@ -966,14 +966,14 @@ if [[ ! -s "${WEB_ROOT}/index.html" ]]; then
 
     <footer class="lb-foot">
       <span id="lbProtoNote">传输协议：HTTPS</span>
-      <span>LinkBench Connectivity Suite · 轻量级无损延迟测速服务</span>
+      <span>© 68speetest.com · 轻量级无损节点延迟测速服务</span>
     </footer>
   </div>
 
 <script>
 (function () {
   var TOTAL = 12;
-  var host = window.location.hostname || 'localhost';
+  var host = window.location.hostname || '68speetest.com';
   var scheme = window.location.protocol.replace(':', '').toUpperCase();
 
   var elTarget = document.getElementById('lbTargetInfo');
@@ -1012,7 +1012,7 @@ if [[ ! -s "${WEB_ROOT}/index.html" ]]; then
       elTokenErr.textContent = '请输入有效的运维压测口令。';
       return;
     }
-    elTokenErr.textContent = '口令校验未通过：当前公开测速入口仅支持无损延迟采样，已阻止大流量压测任务。';
+    elTokenErr.textContent = '口令校验未通过：68speetest.com 公开测速入口仅支持无损延迟采样，已阻止大流量压测任务。';
     elTokenIn.value = '';
   });
 
@@ -1137,7 +1137,7 @@ HTML_EOF
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>FiberPulse · 宽带延迟与线路测速</title>
+<title>68SpeeTest · 宽带延迟与线路测速 | 68speetest.com</title>
 <style>
   :root {
     --fp-canvas: #f3f6f8;
@@ -1547,14 +1547,10 @@ HTML_EOF
   <div class="fp-shell">
     <header class="fp-topbar">
       <div class="fp-brand">
-        <div class="fp-logo" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="2 13 6 13 9 5 14 19 17 13 22 13" />
-          </svg>
-        </div>
+        <div class="fp-logo" aria-hidden="true" style="color:#ffffff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:800;font-size:15px;letter-spacing:-0.04em;">68</div>
         <div class="fp-brand-text">
-          <strong>FiberPulse 线路测速</strong>
-          <span>宽带往返延迟与链路抖动诊断</span>
+          <strong>68SpeeTest 线路测速</strong>
+          <span>68speetest.com · 宽带往返延迟与链路抖动诊断</span>
         </div>
       </div>
       <div class="fp-chips">
@@ -1660,7 +1656,7 @@ HTML_EOF
     </main>
 
     <footer class="fp-foot">
-      FiberPulse Network Diagnostics · 轻量级 HTTP/TLS 响应测速接口（零大文件下载消耗）
+      © 68speetest.com · 68SpeeTest 轻量级 HTTP/TLS 响应测速接口（零大文件下载消耗）
     </footer>
   </div>
 
@@ -1668,7 +1664,7 @@ HTML_EOF
 (function () {
   var ROUNDS = 10;
   var ARC_LEN = 320.44;
-  var host = window.location.hostname || 'localhost';
+  var host = window.location.hostname || '68speetest.com';
   var proto = window.location.protocol.replace(':', '').toUpperCase();
 
   var elHostChip = document.getElementById('fpHostChip');
@@ -1729,7 +1725,7 @@ HTML_EOF
       elGateMsg.textContent = '请先输入测速授权码后再执行校验。';
       return;
     }
-    elGateMsg.textContent = '授权码校验失败：当前公共测速点未开放免密高负载压测，请使用标准延迟探测模式。';
+    elGateMsg.textContent = '授权码校验失败：68speetest.com 公共测速节点未开放免密高负载压测，请使用标准延迟探测模式。';
     elKeyInput.value = '';
   });
 
@@ -2003,7 +1999,7 @@ for domain in "${DOMAINS[@]}"; do
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control \"no-store, no-cache, must-revalidate\" always;
-        return 200 '{\"ok\":true,\"probe\":\"linkbench\"}\\n';
+        return 200 '{\"ok\":true,\"site\":\"68speetest.com\",\"probe\":\"bench\"}\\n';
     }
 
     location / {
@@ -2025,7 +2021,7 @@ for domain in "${DOMAINS[@]}"; do
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control \"no-store, no-cache, must-revalidate\" always;
-        return 200 '{\"ok\":true,\"probe\":\"fiberpulse\"}\\n';
+        return 200 '{\"ok\":true,\"site\":\"68speetest.com\",\"probe\":\"edge\"}\\n';
     }
 
     location / {
@@ -2037,10 +2033,10 @@ for domain in "${DOMAINS[@]}"; do
         fi
     fi
 
-    PROBE_TAG="fiberpulse"
+    PROBE_TAG="edge"
     EXTRA_TLS_LINES=""
     if [[ "$SCENE_MODE" == "2" ]]; then
-        PROBE_TAG="linkbench"
+        PROBE_TAG="bench"
         EXTRA_TLS_LINES="    ssl_ecdh_curve X25519:prime256v1:secp384r1;
     ssl_prefer_server_ciphers off;
 "
@@ -2069,7 +2065,7 @@ ${EXTRA_TLS_LINES}    ${SSL_CACHE_DIRECTIVE}
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control "no-store, no-cache, must-revalidate" always;
-        return 200 '{"ok":true,"probe":"${PROBE_TAG}"}\n';
+        return 200 '{"ok":true,"site":"68speetest.com","probe":"${PROBE_TAG}"}\n';
     }
 
     location / {

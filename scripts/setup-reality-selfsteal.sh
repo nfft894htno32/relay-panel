@@ -451,7 +451,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>LinkBench — 线路延迟与连通性测速</title>
+<title>68speetest.com — 节点连通性与延迟测速基准</title>
 <style>
   :root {
     --lb-bg: #f6f4ef;
@@ -763,8 +763,8 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
   <div class="lb-wrap">
     <nav class="lb-nav">
       <div class="lb-mark">
-        <span class="lb-monogram">LB</span>
-        <span class="lb-mark-name">LinkBench 测速基准</span>
+        <span class="lb-monogram">68</span>
+        <span class="lb-mark-name">68speetest.com 测速基准</span>
       </div>
       <div class="lb-live-tag"><i></i> 节点在线 · 低负载探测已就绪</div>
     </nav>
@@ -772,7 +772,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
     <main class="lb-panel">
       <section class="lb-hero">
         <div>
-          <h1>线路响应与稳定度测速</h1>
+          <h1>68SpeeTest 线路响应与稳定度测速</h1>
           <p class="lb-hero-sub" id="lbTargetInfo">测速节点：正在解析...</p>
         </div>
         <div class="lb-cta-group">
@@ -849,14 +849,14 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
 
     <footer class="lb-foot">
       <span id="lbProtoNote">传输协议：HTTPS</span>
-      <span>LinkBench Connectivity Suite · 轻量级无损延迟测速服务</span>
+      <span>© 68speetest.com · 轻量级无损节点延迟测速服务</span>
     </footer>
   </div>
 
 <script>
 (function () {
   var TOTAL = 12;
-  var host = window.location.hostname || 'localhost';
+  var host = window.location.hostname || '68speetest.com';
   var scheme = window.location.protocol.replace(':', '').toUpperCase();
 
   var elTarget = document.getElementById('lbTargetInfo');
@@ -895,7 +895,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
       elTokenErr.textContent = '请输入有效的运维压测口令。';
       return;
     }
-    elTokenErr.textContent = '口令校验未通过：当前公开测速入口仅支持无损延迟采样，已阻止大流量压测任务。';
+    elTokenErr.textContent = '口令校验未通过：68speetest.com 公开测速入口仅支持无损延迟采样，已阻止大流量压测任务。';
     elTokenIn.value = '';
   });
 
@@ -1177,7 +1177,7 @@ for domain in "${DOMAINS[@]}"; do
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control \"no-store, no-cache, must-revalidate\" always;
-        return 200 '{\"ok\":true,\"probe\":\"linkbench\"}\\n';
+        return 200 '{\"ok\":true,\"site\":\"68speetest.com\",\"probe\":\"bench\"}\\n';
     }
 
     location / {
@@ -1213,7 +1213,7 @@ ${HTTPS_LISTEN_BLOCK}
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control "no-store, no-cache, must-revalidate" always;
-        return 200 '{"ok":true,"probe":"linkbench"}\n';
+        return 200 '{"ok":true,"site":"68speetest.com","probe":"bench"}\n';
     }
 
     location / {
@@ -1270,7 +1270,7 @@ for domain in "${DOMAINS[@]}"; do
         error "[${domain}] 本机回源 HTTPS 校验状态码为 ${PAGE_STATUS}（预期 200），已回滚原配置"
     fi
 
-    if ! grep -q "LinkBench" <<< "$PAGE_BODY"; then
+    if ! grep -q "68speetest.com" <<< "$PAGE_BODY"; then
         rollback_all
         error "[${domain}] 本机回源页面内容校验未通过，已回滚原配置"
     fi

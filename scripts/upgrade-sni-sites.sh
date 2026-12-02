@@ -46,7 +46,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>FiberPulse · 宽带延迟与线路测速</title>
+<title>68SpeeTest · 宽带延迟与线路测速 | 68speetest.com</title>
 <style>
   :root {
     --fp-canvas: #f3f6f8;
@@ -456,14 +456,10 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
   <div class="fp-shell">
     <header class="fp-topbar">
       <div class="fp-brand">
-        <div class="fp-logo" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="2 13 6 13 9 5 14 19 17 13 22 13" />
-          </svg>
-        </div>
+        <div class="fp-logo" aria-hidden="true" style="color:#ffffff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:800;font-size:15px;letter-spacing:-0.04em;">68</div>
         <div class="fp-brand-text">
-          <strong>FiberPulse 线路测速</strong>
-          <span>宽带往返延迟与链路抖动诊断</span>
+          <strong>68SpeeTest 线路测速</strong>
+          <span>68speetest.com · 宽带往返延迟与链路抖动诊断</span>
         </div>
       </div>
       <div class="fp-chips">
@@ -569,7 +565,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
     </main>
 
     <footer class="fp-foot">
-      FiberPulse Network Diagnostics · 轻量级 HTTP/TLS 响应测速接口（零大文件下载消耗）
+      © 68speetest.com · 68SpeeTest 轻量级 HTTP/TLS 响应测速接口（零大文件下载消耗）
     </footer>
   </div>
 
@@ -577,7 +573,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
 (function () {
   var ROUNDS = 10;
   var ARC_LEN = 320.44;
-  var host = window.location.hostname || 'localhost';
+  var host = window.location.hostname || '68speetest.com';
   var proto = window.location.protocol.replace(':', '').toUpperCase();
 
   var elHostChip = document.getElementById('fpHostChip');
@@ -638,7 +634,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
       elGateMsg.textContent = '请先输入测速授权码后再执行校验。';
       return;
     }
-    elGateMsg.textContent = '授权码校验失败：当前公共测速点未开放免密高负载压测，请使用标准延迟探测模式。';
+    elGateMsg.textContent = '授权码校验失败：68speetest.com 公共测速节点未开放免密高负载压测，请使用标准延迟探测模式。';
     elKeyInput.value = '';
   });
 

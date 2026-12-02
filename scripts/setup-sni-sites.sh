@@ -418,7 +418,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>FiberPulse · 宽带延迟与线路测速</title>
+<title>68SpeeTest · 宽带延迟与线路测速 | 68speetest.com</title>
 <style>
   :root {
     --fp-canvas: #f3f6f8;
@@ -828,14 +828,10 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
   <div class="fp-shell">
     <header class="fp-topbar">
       <div class="fp-brand">
-        <div class="fp-logo" aria-hidden="true">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="2 13 6 13 9 5 14 19 17 13 22 13" />
-          </svg>
-        </div>
+        <div class="fp-logo" aria-hidden="true" style="color:#ffffff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:800;font-size:15px;letter-spacing:-0.04em;">68</div>
         <div class="fp-brand-text">
-          <strong>FiberPulse 线路测速</strong>
-          <span>宽带往返延迟与链路抖动诊断</span>
+          <strong>68SpeeTest 线路测速</strong>
+          <span>68speetest.com · 宽带往返延迟与链路抖动诊断</span>
         </div>
       </div>
       <div class="fp-chips">
@@ -941,7 +937,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
     </main>
 
     <footer class="fp-foot">
-      FiberPulse Network Diagnostics · 轻量级 HTTP/TLS 响应测速接口（零大文件下载消耗）
+      © 68speetest.com · 68SpeeTest 轻量级 HTTP/TLS 响应测速接口（零大文件下载消耗）
     </footer>
   </div>
 
@@ -949,7 +945,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
 (function () {
   var ROUNDS = 10;
   var ARC_LEN = 320.44;
-  var host = window.location.hostname || 'localhost';
+  var host = window.location.hostname || '68speetest.com';
   var proto = window.location.protocol.replace(':', '').toUpperCase();
 
   var elHostChip = document.getElementById('fpHostChip');
@@ -1010,7 +1006,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
       elGateMsg.textContent = '请先输入测速授权码后再执行校验。';
       return;
     }
-    elGateMsg.textContent = '授权码校验失败：当前公共测速点未开放免密高负载压测，请使用标准延迟探测模式。';
+    elGateMsg.textContent = '授权码校验失败：68speetest.com 公共测速节点未开放免密高负载压测，请使用标准延迟探测模式。';
     elKeyInput.value = '';
   });
 
@@ -1268,7 +1264,7 @@ server {
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control "no-store, no-cache, must-revalidate" always;
-        return 200 '{"ok":true,"probe":"fiberpulse"}\n';
+        return 200 '{"ok":true,"site":"68speetest.com","probe":"edge"}\n';
     }
 
     location / {
@@ -1298,7 +1294,7 @@ ${HTTPS_LISTEN_BLOCK}
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control "no-store, no-cache, must-revalidate" always;
-        return 200 '{"ok":true,"probe":"fiberpulse"}\n';
+        return 200 '{"ok":true,"site":"68speetest.com","probe":"edge"}\n';
     }
 
     location / {
@@ -1353,7 +1349,7 @@ for domain in "${DOMAINS[@]}"; do
         error "[${domain}] 本机 HTTPS 首页验证状态码为 ${PAGE_STATUS}（预期 200），已恢复原配置"
     fi
 
-    if ! grep -q "FiberPulse" <<< "$PAGE_BODY"; then
+    if ! grep -q "68speetest.com" <<< "$PAGE_BODY"; then
         rollback_all
         error "[${domain}] 本机 HTTPS 首页响应内容不符合测速页预期，已恢复原配置"
     fi
@@ -1371,7 +1367,7 @@ for domain in "${DOMAINS[@]}"; do
 done
 echo
 echo " HTTPS 监听地址： ${LISTEN_SUMMARY}"
-echo " HTTP 状态码：    200 OK（FiberPulse 线路测速页）"
+echo " HTTP 状态码：    200 OK（68speetest.com 线路测速页）"
 echo " SSL 续期引擎：   acme.sh (/root/.acme.sh，续期自动 reload nginx)"
 if [[ "$LISTEN_MODE" == "1" ]]; then
     echo " 公网 443 状态：  已腾出给 relay-node 多 SNI 分流"
