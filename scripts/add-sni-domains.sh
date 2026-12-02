@@ -568,563 +568,597 @@ if [[ ! -s "${WEB_ROOT}/index.html" ]]; then
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>68speetest.com — 节点连通性与延迟测速基准</title>
+<title>爱测速-免费公益的网速测试 · lovespeedtest.com</title>
 <style>
   :root {
-    --lb-bg: #f6f4ef;
-    --lb-paper: #fffdf9;
-    --lb-tint: #f1ede4;
-    --lb-border: #dfd9cc;
-    --lb-ink: #1c1917;
-    --lb-muted: #6b645b;
-    --lb-indigo: #4338ca;
-    --lb-indigo-soft: #eef2ff;
-    --lb-sage: #15803d;
-    --lb-sage-soft: #f0fdf4;
-    --lb-amber: #b45309;
-    --lb-amber-soft: #fef3c7;
-    --lb-red: #b91c1c;
+    --ac-bg: #111318;
+    --ac-panel: #181c24;
+    --ac-panel-2: #1f2430;
+    --ac-line: #2a303e;
+    --ac-ink: #f1f5f9;
+    --ac-sub: #94a3b8;
+    --ac-mint: #34d399;
+    --ac-mint-dim: rgba(52, 211, 153, 0.14);
+    --ac-rose: #fb7185;
+    --ac-rose-dim: rgba(251, 113, 133, 0.14);
+    --ac-amber: #fbbf24;
   }
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     min-height: 100vh;
-    font-family: "Noto Sans SC", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-    color: var(--lb-ink);
-    background-color: var(--lb-bg);
-    background-image: radial-gradient(rgba(28, 25, 23, 0.08) 1px, transparent 1px);
-    background-size: 22px 22px;
+    font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    color: var(--ac-ink);
+    background:
+      radial-gradient(620px 340px at 85% 0%, rgba(52, 211, 153, 0.08), transparent 60%),
+      radial-gradient(560px 320px at 10% 100%, rgba(251, 113, 133, 0.08), transparent 62%),
+      var(--ac-bg);
     line-height: 1.5;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px 16px;
   }
-  .lb-wrap {
-    max-width: 920px;
-    margin: 0 auto;
-    padding: 26px 18px 40px;
+  .ac-shell {
+    width: 100%;
+    max-width: 960px;
+    display: grid;
+    grid-template-columns: 290px 1fr;
+    gap: 18px;
+    align-items: stretch;
+  }
+  @media (max-width: 820px) {
+    .ac-shell { grid-template-columns: 1fr; }
+  }
+  .ac-card {
+    background: var(--ac-panel);
+    border: 1px solid var(--ac-line);
+    border-radius: 18px;
+    padding: 22px;
+  }
+  .ac-rail {
     display: flex;
     flex-direction: column;
-    gap: 18px;
-  }
-  .lb-nav {
-    display: flex;
     justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 10px;
-    padding-bottom: 14px;
-    border-bottom: 2px solid var(--lb-ink);
+    gap: 20px;
   }
-  .lb-mark {
+  .ac-brand {
     display: flex;
-    align-items: center;
-    gap: 10px;
+    align-items: flex-start;
+    gap: 12px;
   }
-  .lb-monogram {
-    width: 32px;
-    height: 32px;
-    border-radius: 8px;
-    background: var(--lb-ink);
-    color: #fffdf9;
-    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    font-weight: 700;
-    font-size: 14px;
+  .ac-emblem {
+    width: 38px;
+    height: 38px;
+    border-radius: 11px;
+    background: var(--ac-rose-dim);
+    border: 1px solid rgba(251, 113, 133, 0.3);
     display: grid;
     place-items: center;
-    letter-spacing: -0.02em;
+    flex-shrink: 0;
   }
-  .lb-mark-name {
+  .ac-brand h1 {
     font-size: 17px;
-    font-weight: 800;
-    letter-spacing: -0.02em;
-  }
-  .lb-live-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    padding: 5px 12px;
-    border-radius: 8px;
-    background: var(--lb-sage-soft);
-    border: 1px solid rgba(21, 128, 61, 0.25);
-    color: var(--lb-sage);
-    font-size: 12px;
-    font-weight: 600;
-  }
-  .lb-live-tag i {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: var(--lb-sage);
-    display: inline-block;
-  }
-  .lb-panel {
-    background: var(--lb-paper);
-    border: 1px solid var(--lb-border);
-    border-radius: 14px;
-    box-shadow: 0 10px 26px rgba(28, 25, 23, 0.05);
-    overflow: hidden;
-  }
-  .lb-hero {
-    padding: 22px 24px;
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 16px;
-    border-bottom: 1px solid var(--lb-border);
-  }
-  .lb-hero h1 {
-    font-size: 21px;
     font-weight: 700;
+    line-height: 1.3;
     letter-spacing: -0.01em;
   }
-  .lb-hero-sub {
+  .ac-domain {
     margin-top: 4px;
-    font-size: 13px;
-    color: var(--lb-muted);
     font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  }
-  .lb-cta-group {
-    display: flex;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .lb-btn {
-    border-radius: 10px;
-    padding: 11px 22px;
-    font-size: 13.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: transform 0.12s ease, opacity 0.12s ease, background 0.12s ease;
-  }
-  .lb-btn-go {
-    border: 1px solid var(--lb-indigo);
-    background: var(--lb-indigo);
-    color: #ffffff;
-  }
-  .lb-btn-go:hover:not(:disabled) { transform: translateY(-1px); opacity: 0.94; }
-  .lb-btn-go:disabled { opacity: 0.55; cursor: not-allowed; }
-  .lb-btn-alt {
-    border: 1px solid var(--lb-border);
-    background: var(--lb-tint);
-    color: var(--lb-ink);
-  }
-  .lb-btn-alt:hover { background: #e8e2d5; }
-  .lb-drawer {
-    display: none;
-    padding: 16px 24px;
-    background: var(--lb-tint);
-    border-bottom: 1px solid var(--lb-border);
-  }
-  .lb-drawer.open { display: block; }
-  .lb-drawer-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .lb-drawer-note {
-    font-size: 12.5px;
-    color: var(--lb-muted);
-    margin-bottom: 10px;
-  }
-  .lb-token-in {
-    flex: 1;
-    min-width: 210px;
-    padding: 9px 12px;
-    border-radius: 8px;
-    border: 1px solid var(--lb-border);
-    background: var(--lb-paper);
-    color: var(--lb-ink);
-    font-size: 13px;
-    outline: none;
-  }
-  .lb-token-in:focus { border-color: var(--lb-indigo); }
-  .lb-token-btn {
-    padding: 9px 16px;
-    border-radius: 8px;
-    border: none;
-    background: var(--lb-ink);
-    color: #fffdf9;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .lb-drawer-err {
-    display: none;
-    margin-top: 10px;
-    padding: 8px 12px;
-    border-radius: 8px;
-    background: var(--lb-amber-soft);
-    border: 1px solid rgba(180, 83, 9, 0.28);
-    color: var(--lb-amber);
-    font-size: 12.5px;
-  }
-  .lb-band {
-    padding: 22px 24px;
-    display: grid;
-    grid-template-columns: 240px 1fr;
-    gap: 20px;
-    align-items: center;
-    border-bottom: 1px solid var(--lb-border);
-  }
-  @media (max-width: 720px) {
-    .lb-band { grid-template-columns: 1fr; }
-  }
-  .lb-big-label {
     font-size: 12px;
-    font-weight: 600;
-    color: var(--lb-muted);
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
+    color: var(--ac-mint);
   }
-  .lb-big-num {
-    margin-top: 6px;
-    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    font-size: 46px;
-    font-weight: 800;
-    letter-spacing: -0.04em;
-    line-height: 1.05;
-    color: var(--lb-ink);
-    font-variant-numeric: tabular-nums;
-  }
-  .lb-big-num span {
-    font-size: 15px;
-    font-weight: 600;
-    color: var(--lb-muted);
-    margin-left: 4px;
-  }
-  .lb-big-status {
-    margin-top: 8px;
+  .ac-info-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 14px;
+    border-radius: 12px;
+    background: var(--ac-panel-2);
+    border: 1px solid var(--ac-line);
     font-size: 12.5px;
-    color: var(--lb-muted);
   }
-  .lb-spark-wrap {
-    background: var(--lb-tint);
-    border: 1px solid var(--lb-border);
-    border-radius: 10px;
-    padding: 12px 14px 10px;
-  }
-  .lb-spark-head {
+  .ac-info-row {
     display: flex;
     justify-content: space-between;
-    font-size: 11.5px;
-    color: var(--lb-muted);
-    margin-bottom: 6px;
+    gap: 10px;
+    align-items: center;
+  }
+  .ac-info-row span { color: var(--ac-sub); flex-shrink: 0; }
+  .ac-info-row strong {
+    color: var(--ac-ink);
     font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    font-size: 12px;
+    text-align: right;
+    word-break: break-all;
   }
-  .lb-spark-svg { width: 100%; height: 92px; display: block; }
-  .lb-kpis {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    border-bottom: 1px solid var(--lb-border);
+  .ac-rail-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
   }
-  @media (max-width: 640px) {
-    .lb-kpis { grid-template-columns: repeat(2, 1fr); }
+  .ac-run-btn {
+    width: 100%;
+    border: none;
+    border-radius: 12px;
+    padding: 13px 18px;
+    font-size: 14.5px;
+    font-weight: 700;
+    color: #0b1410;
+    background: var(--ac-mint);
+    cursor: pointer;
+    transition: transform 0.12s ease, opacity 0.12s ease;
   }
-  .lb-kpi {
-    padding: 16px 20px;
-    border-right: 1px solid var(--lb-border);
+  .ac-run-btn:hover:not(:disabled) { transform: translateY(-1px); opacity: 0.94; }
+  .ac-run-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+  .ac-bw-btn {
+    width: 100%;
+    border: 1px solid var(--ac-line);
+    border-radius: 12px;
+    padding: 10px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ac-sub);
+    background: transparent;
+    cursor: pointer;
   }
-  .lb-kpi:last-child { border-right: none; }
-  @media (max-width: 640px) {
-    .lb-kpi:nth-child(2n) { border-right: none; }
-    .lb-kpi:nth-child(-n+2) { border-bottom: 1px solid var(--lb-border); }
+  .ac-bw-btn:hover { background: var(--ac-panel-2); color: var(--ac-ink); }
+  .ac-auth-box {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border-radius: 12px;
+    background: var(--ac-panel-2);
+    border: 1px solid var(--ac-line);
   }
-  .lb-kpi-k { font-size: 12px; color: var(--lb-muted); }
-  .lb-kpi-v {
+  .ac-auth-box.open { display: flex; }
+  .ac-auth-box p { font-size: 12px; color: var(--ac-sub); }
+  .ac-auth-in {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid var(--ac-line);
+    background: var(--ac-bg);
+    color: var(--ac-ink);
+    font-size: 12.5px;
+    outline: none;
+  }
+  .ac-auth-in:focus { border-color: var(--ac-mint); }
+  .ac-auth-submit {
+    border: none;
+    border-radius: 8px;
+    padding: 8px 12px;
+    background: #334155;
+    color: var(--ac-ink);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ac-auth-note {
+    display: none;
+    font-size: 12px;
+    color: var(--ac-rose);
+  }
+  .ac-deck {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .ac-hero {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 14px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--ac-line);
+  }
+  .ac-hero-label { font-size: 12px; color: var(--ac-sub); letter-spacing: 0.04em; }
+  .ac-hero-num {
     margin-top: 4px;
     font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    font-size: 22px;
+    font-size: 48px;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+  }
+  .ac-hero-num small { font-size: 15px; font-weight: 600; color: var(--ac-sub); margin-left: 5px; }
+  .ac-grade-pill {
+    padding: 6px 13px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    background: var(--ac-panel-2);
+    border: 1px solid var(--ac-line);
+    color: var(--ac-sub);
+  }
+  .ac-grade-pill.ok { background: var(--ac-mint-dim); border-color: rgba(52, 211, 153, 0.35); color: var(--ac-mint); }
+  .ac-grade-pill.mid { background: rgba(251, 191, 36, 0.14); border-color: rgba(251, 191, 36, 0.35); color: var(--ac-amber); }
+  .ac-grade-pill.bad { background: var(--ac-rose-dim); border-color: rgba(251, 113, 133, 0.35); color: var(--ac-rose); }
+  .ac-meter {
+    display: grid;
+    grid-template-columns: repeat(20, 1fr);
+    gap: 4px;
+    height: 10px;
+  }
+  .ac-seg {
+    border-radius: 3px;
+    background: #242a37;
+    transition: background 0.18s ease;
+  }
+  .ac-chart-box {
+    background: var(--ac-panel-2);
+    border: 1px solid var(--ac-line);
+    border-radius: 14px;
+    padding: 14px 16px;
+  }
+  .ac-chart-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 12px;
+    color: var(--ac-sub);
+    margin-bottom: 8px;
+  }
+  .ac-chart-svg { width: 100%; height: 112px; display: block; }
+  .ac-metrics {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .ac-metrics { grid-template-columns: repeat(2, 1fr); }
+  }
+  .ac-tile {
+    background: var(--ac-panel-2);
+    border: 1px solid var(--ac-line);
+    border-radius: 12px;
+    padding: 12px 14px;
+  }
+  .ac-tile-k { font-size: 11.5px; color: var(--ac-sub); }
+  .ac-tile-v {
+    margin-top: 5px;
+    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    font-size: 20px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
   }
-  .lb-kpi-v small { font-size: 12px; font-weight: 500; color: var(--lb-muted); margin-left: 3px; }
-  .lb-trace {
-    padding: 16px 24px 20px;
-  }
-  .lb-trace-head {
-    display: flex;
-    justify-content: space-between;
-    align-items: center;
-    margin-bottom: 10px;
-    font-size: 12px;
-    color: var(--lb-muted);
-  }
-  .lb-pills {
+  .ac-tile-v small { font-size: 11.5px; color: var(--ac-sub); font-weight: 500; margin-left: 3px; }
+  .ac-log-strip {
     display: flex;
     flex-wrap: wrap;
-    gap: 7px;
-    min-height: 30px;
+    gap: 6px;
+    min-height: 28px;
   }
-  .lb-pill {
+  .ac-chip {
     font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    font-size: 11.5px;
-    padding: 4px 9px;
+    font-size: 11px;
+    padding: 3px 8px;
     border-radius: 6px;
-    background: var(--lb-tint);
-    border: 1px solid var(--lb-border);
-    color: var(--lb-ink);
+    background: var(--ac-panel-2);
+    border: 1px solid var(--ac-line);
+    color: var(--ac-sub);
   }
-  .lb-pill.ok { background: var(--lb-indigo-soft); border-color: rgba(67, 56, 202, 0.22); color: var(--lb-indigo); }
-  .lb-pill.err { background: #fef2f2; border-color: rgba(185, 28, 28, 0.25); color: var(--lb-red); }
-  .lb-foot {
+  .ac-chip.hit { color: var(--ac-mint); border-color: rgba(52, 211, 153, 0.28); }
+  .ac-chip.miss { color: var(--ac-rose); border-color: rgba(251, 113, 133, 0.28); }
+  .ac-foot {
+    margin-top: auto;
+    padding-top: 10px;
+    border-top: 1px solid var(--ac-line);
     display: flex;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 8px;
     font-size: 12px;
-    color: var(--lb-muted);
-    padding: 2px 4px;
+    color: var(--ac-sub);
   }
 </style>
 </head>
 <body>
-  <div class="lb-wrap">
-    <nav class="lb-nav">
-      <div class="lb-mark">
-        <span class="lb-monogram">68</span>
-        <span class="lb-mark-name">68speetest.com 测速基准</span>
-      </div>
-      <div class="lb-live-tag"><i></i> 节点在线 · 低负载探测已就绪</div>
-    </nav>
-
-    <main class="lb-panel">
-      <section class="lb-hero">
-        <div>
-          <h1>68SpeeTest 线路响应与稳定度测速</h1>
-          <p class="lb-hero-sub" id="lbTargetInfo">测速节点：正在解析...</p>
-        </div>
-        <div class="lb-cta-group">
-          <button type="button" class="lb-btn lb-btn-go" id="lbStartBtn">开始测速</button>
-          <button type="button" class="lb-btn lb-btn-alt" id="lbBwToggle">带宽压力测试</button>
-        </div>
-      </section>
-
-      <section class="lb-drawer" id="lbDrawer">
-        <p class="lb-drawer-note">全速率带宽压测仅限内部运维诊断使用，公共访问默认采用无损轻量探测以防止异常流量消耗。</p>
-        <form class="lb-drawer-row" id="lbTokenForm">
-          <input class="lb-token-in" id="lbTokenIn" type="password" placeholder="输入运维压测口令 (Benchmark Key)" autocomplete="off" />
-          <button type="submit" class="lb-token-btn">提交校验</button>
-        </form>
-        <div class="lb-drawer-err" id="lbTokenErr"></div>
-      </section>
-
-      <section class="lb-band">
-        <div>
-          <div class="lb-big-label">平均响应耗时</div>
-          <div class="lb-big-num"><b id="lbAvgVal">--</b><span>ms</span></div>
-          <div class="lb-big-status" id="lbStatusLine">点击「开始测速」执行 12 轮连续采样</div>
-        </div>
-        <div class="lb-spark-wrap">
-          <div class="lb-spark-head">
-            <span>实时往返延迟曲线 (ms)</span>
-            <span id="lbSparkRange">量程：等待采样</span>
+  <div class="ac-shell">
+    <aside class="ac-card ac-rail">
+      <div style="display:flex;flex-direction:column;gap:18px;">
+        <div class="ac-brand">
+          <div class="ac-emblem" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#fb7185" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z" />
+            </svg>
           </div>
-          <svg class="lb-spark-svg" viewBox="0 0 420 92" preserveAspectRatio="none" aria-label="延迟曲线图">
-            <defs>
-              <linearGradient id="lbAreaFill" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="#4338ca" stop-opacity="0.22" />
-                <stop offset="100%" stop-color="#4338ca" stop-opacity="0.01" />
-              </linearGradient>
-            </defs>
-            <line x1="0" y1="23" x2="420" y2="23" stroke="#dfd9cc" stroke-dasharray="3 4" />
-            <line x1="0" y1="46" x2="420" y2="46" stroke="#dfd9cc" stroke-dasharray="3 4" />
-            <line x1="0" y1="69" x2="420" y2="69" stroke="#dfd9cc" stroke-dasharray="3 4" />
-            <path id="lbArea" d="" fill="url(#lbAreaFill)" />
-            <polyline id="lbLine" points="" fill="none" stroke="#4338ca" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
+          <div>
+            <h1>爱测速-免费公益的网速测试</h1>
+            <div class="ac-domain">lovespeedtest.com</div>
+          </div>
+        </div>
+
+        <div class="ac-info-list">
+          <div class="ac-info-row"><span>测速接入点</span><strong id="acHost">lovespeedtest.com</strong></div>
+          <div class="ac-info-row"><span>传输方式</span><strong id="acProto">HTTPS</strong></div>
+          <div class="ac-info-row"><span>节点状态</span><strong style="color:#34d399;">在线就绪</strong></div>
+          <div class="ac-info-row"><span>采样进度</span><strong id="acProg">0 / 12</strong></div>
+        </div>
+      </div>
+
+      <div class="ac-rail-actions">
+        <button type="button" class="ac-run-btn" id="acRunBtn">启动网络测速</button>
+        <button type="button" class="ac-bw-btn" id="acBwToggle">公益带宽压测校验</button>
+
+        <form class="ac-auth-box" id="acAuthBox">
+          <p>公益节点默认关闭公开大流量压测以防滥用，运维成员可输入校验口令继续。</p>
+          <input class="ac-auth-in" id="acKeyIn" type="password" placeholder="输入公益节点压测口令" autocomplete="off" />
+          <button type="submit" class="ac-auth-submit">校验并申请压测</button>
+          <div class="ac-auth-note" id="acAuthNote"></div>
+        </form>
+      </div>
+    </aside>
+
+    <main class="ac-card ac-deck">
+      <section class="ac-hero">
+        <div>
+          <div class="ac-hero-label">实时往返平均延迟</div>
+          <div class="ac-hero-num"><span id="acAvgVal">--</span><small>ms</small></div>
+        </div>
+        <span class="ac-grade-pill" id="acGrade">待开始</span>
+      </section>
+
+      <div class="ac-meter" id="acMeter" aria-label="信号强度指示条"></div>
+
+      <section class="ac-chart-box">
+        <div class="ac-chart-head">
+          <span>连续探测延迟走势 (12 轮)</span>
+          <span id="acRangeTxt">量程：--</span>
+        </div>
+        <svg class="ac-chart-svg" viewBox="0 0 480 112" preserveAspectRatio="none" aria-label="实时延迟折线图">
+          <defs>
+            <linearGradient id="acWaveGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#34d399" stop-opacity="0.28" />
+              <stop offset="100%" stop-color="#34d399" stop-opacity="0.01" />
+            </linearGradient>
+          </defs>
+          <line x1="0" y1="28" x2="480" y2="28" stroke="#2a303e" stroke-dasharray="4 4" />
+          <line x1="0" y1="56" x2="480" y2="56" stroke="#2a303e" stroke-dasharray="4 4" />
+          <line x1="0" y1="84" x2="480" y2="84" stroke="#2a303e" stroke-dasharray="4 4" />
+          <line id="acAvgLine" x1="0" y1="56" x2="480" y2="56" stroke="#fb7185" stroke-width="1.2" stroke-dasharray="5 5" opacity="0" />
+          <path id="acArea" d="" fill="url(#acWaveGrad)" />
+          <polyline id="acPoly" points="" fill="none" stroke="#34d399" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </section>
+
+      <section class="ac-metrics">
+        <div class="ac-tile">
+          <div class="ac-tile-k">最佳延迟</div>
+          <div class="ac-tile-v"><span id="acMinVal">--</span><small>ms</small></div>
+        </div>
+        <div class="ac-tile">
+          <div class="ac-tile-k">P95 延迟</div>
+          <div class="ac-tile-v"><span id="acP95Val">--</span><small>ms</small></div>
+        </div>
+        <div class="ac-tile">
+          <div class="ac-tile-k">抖动均值</div>
+          <div class="ac-tile-v"><span id="acJitVal">--</span><small>ms</small></div>
+        </div>
+        <div class="ac-tile">
+          <div class="ac-tile-k">丢包率</div>
+          <div class="ac-tile-v"><span id="acLossVal">--</span><small>%</small></div>
         </div>
       </section>
 
-      <section class="lb-kpis">
-        <div class="lb-kpi">
-          <div class="lb-kpi-k">最佳延迟 (Min)</div>
-          <div class="lb-kpi-v"><span id="lbMinVal">--</span><small>ms</small></div>
-        </div>
-        <div class="lb-kpi">
-          <div class="lb-kpi-k">高分位延迟 (P95)</div>
-          <div class="lb-kpi-v"><span id="lbP95Val">--</span><small>ms</small></div>
-        </div>
-        <div class="lb-kpi">
-          <div class="lb-kpi-k">延迟抖动 (Jitter)</div>
-          <div class="lb-kpi-v"><span id="lbJitVal">--</span><small>ms</small></div>
-        </div>
-        <div class="lb-kpi">
-          <div class="lb-kpi-k">连通稳定度</div>
-          <div class="lb-kpi-v"><span id="lbOkVal">--</span><small>%</small></div>
-        </div>
+      <section class="ac-log-strip" id="acLogs">
+        <span class="ac-chip">点击左侧「启动网络测速」开始检测</span>
       </section>
 
-      <section class="lb-trace">
-        <div class="lb-trace-head">
-          <span>采样包记录</span>
-          <span id="lbCounter">0 / 12 次</span>
-        </div>
-        <div class="lb-pills" id="lbPills">
-          <span class="lb-pill">等待启动测试...</span>
-        </div>
-      </section>
+      <footer class="ac-foot">
+        <span id="acStatusMsg">就绪 · 免费公益线路延迟检测</span>
+        <span>爱测速 · lovespeedtest.com</span>
+      </footer>
     </main>
-
-    <footer class="lb-foot">
-      <span id="lbProtoNote">传输协议：HTTPS</span>
-      <span>© 68speetest.com · 轻量级无损节点延迟测速服务</span>
-    </footer>
   </div>
 
 <script>
 (function () {
-  var TOTAL = 12;
-  var host = window.location.hostname || '68speetest.com';
-  var scheme = window.location.protocol.replace(':', '').toUpperCase();
+  var PROBE_COUNT = 12;
+  var SEG_COUNT = 20;
+  var curHost = window.location.hostname || 'lovespeedtest.com';
+  var curProto = window.location.protocol.replace(':', '').toUpperCase();
 
-  var elTarget = document.getElementById('lbTargetInfo');
-  var elProto = document.getElementById('lbProtoNote');
-  var elStart = document.getElementById('lbStartBtn');
-  var elToggle = document.getElementById('lbBwToggle');
-  var elDrawer = document.getElementById('lbDrawer');
-  var elForm = document.getElementById('lbTokenForm');
-  var elTokenIn = document.getElementById('lbTokenIn');
-  var elTokenErr = document.getElementById('lbTokenErr');
-  var elAvg = document.getElementById('lbAvgVal');
-  var elMin = document.getElementById('lbMinVal');
-  var elP95 = document.getElementById('lbP95Val');
-  var elJit = document.getElementById('lbJitVal');
-  var elOk = document.getElementById('lbOkVal');
-  var elStatus = document.getElementById('lbStatusLine');
-  var elCounter = document.getElementById('lbCounter');
-  var elPills = document.getElementById('lbPills');
-  var elLine = document.getElementById('lbLine');
-  var elArea = document.getElementById('lbArea');
-  var elRange = document.getElementById('lbSparkRange');
+  var elHost = document.getElementById('acHost');
+  var elProto = document.getElementById('acProto');
+  var elProg = document.getElementById('acProg');
+  var elRun = document.getElementById('acRunBtn');
+  var elBwToggle = document.getElementById('acBwToggle');
+  var elAuthBox = document.getElementById('acAuthBox');
+  var elKeyIn = document.getElementById('acKeyIn');
+  var elAuthNote = document.getElementById('acAuthNote');
+  var elAvg = document.getElementById('acAvgVal');
+  var elGrade = document.getElementById('acGrade');
+  var elMeter = document.getElementById('acMeter');
+  var elRange = document.getElementById('acRangeTxt');
+  var elAvgLine = document.getElementById('acAvgLine');
+  var elArea = document.getElementById('acArea');
+  var elPoly = document.getElementById('acPoly');
+  var elMin = document.getElementById('acMinVal');
+  var elP95 = document.getElementById('acP95Val');
+  var elJit = document.getElementById('acJitVal');
+  var elLoss = document.getElementById('acLossVal');
+  var elLogs = document.getElementById('acLogs');
+  var elStatus = document.getElementById('acStatusMsg');
 
-  elTarget.textContent = '目标节点：' + host + '  (' + scheme + ')';
-  elProto.textContent = '当前链路：' + scheme + ' / TLS 加密传输';
+  elHost.textContent = curHost;
+  elProto.textContent = curProto + ' / TLS';
 
-  elToggle.addEventListener('click', function () {
-    elDrawer.classList.toggle('open');
-    if (elDrawer.classList.contains('open')) elTokenIn.focus();
+  var segs = [];
+  for (var s = 0; s < SEG_COUNT; s++) {
+    var seg = document.createElement('span');
+    seg.className = 'ac-seg';
+    elMeter.appendChild(seg);
+    segs.push(seg);
+  }
+
+  elBwToggle.addEventListener('click', function () {
+    elAuthBox.classList.toggle('open');
+    if (elAuthBox.classList.contains('open')) elKeyIn.focus();
   });
 
-  elForm.addEventListener('submit', function (e) {
-    e.preventDefault();
-    var val = (elTokenIn.value || '').trim();
-    elTokenErr.style.display = 'block';
-    if (!val) {
-      elTokenErr.textContent = '请输入有效的运维压测口令。';
+  elAuthBox.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var token = (elKeyIn.value || '').trim();
+    elAuthNote.style.display = 'block';
+    if (!token) {
+      elAuthNote.textContent = '请输入公益节点压测口令。';
       return;
     }
-    elTokenErr.textContent = '口令校验未通过：68speetest.com 公开测速入口仅支持无损延迟采样，已阻止大流量压测任务。';
-    elTokenIn.value = '';
+    elAuthNote.textContent = '口令校验未通过：lovespeedtest.com 公共节点仅提供免费延迟与稳定性检测。';
+    elKeyIn.value = '';
   });
 
-  function sleep(ms) {
+  function pause(ms) {
     return new Promise(function (r) { setTimeout(r, ms); });
   }
 
-  function drawSparkline(values) {
-    if (!values.length) {
-      elLine.setAttribute('points', '');
+  function renderMeter(avgMs) {
+    var score = Math.max(1, Math.min(SEG_COUNT, Math.round(SEG_COUNT * (1 - Math.min(avgMs, 280) / 300))));
+    for (var i = 0; i < SEG_COUNT; i++) {
+      if (i < score) {
+        segs[i].style.background = avgMs < 90 ? '#34d399' : (avgMs < 180 ? '#fbbf24' : '#fb7185');
+      } else {
+        segs[i].style.background = '#242a37';
+      }
+    }
+  }
+
+  function renderWave(vals, meanVal) {
+    if (!vals.length) {
+      elPoly.setAttribute('points', '');
       elArea.setAttribute('d', '');
-      elRange.textContent = '量程：等待采样';
+      elAvgLine.setAttribute('opacity', '0');
+      elRange.textContent = '量程：--';
       return;
     }
-    var lo = Math.min.apply(null, values);
-    var hi = Math.max.apply(null, values);
-    var padLo = Math.max(0, lo - 4);
-    var padHi = Math.max(padLo + 10, hi + 4);
+    var lo = Math.min.apply(null, vals);
+    var hi = Math.max.apply(null, vals);
+    var yMin = Math.max(0, lo - 4);
+    var yMax = Math.max(yMin + 12, hi + 4);
     elRange.textContent = '量程：' + lo.toFixed(1) + ' ~ ' + hi.toFixed(1) + ' ms';
 
     var pts = [];
-    for (var i = 0; i < values.length; i++) {
-      var x = values.length === 1 ? 210 : Math.round((i / (TOTAL - 1)) * 408) + 6;
-      var norm = (values[i] - padLo) / (padHi - padLo);
-      var y = Math.round(82 - norm * 68);
+    for (var i = 0; i < vals.length; i++) {
+      var x = vals.length === 1 ? 240 : Math.round((i / (PROBE_COUNT - 1)) * 464) + 8;
+      var y = Math.round(100 - ((vals[i] - yMin) / (yMax - yMin)) * 84);
       pts.push(x + ',' + y);
     }
-    elLine.setAttribute('points', pts.join(' '));
-    if (values.length >= 2) {
-      var firstX = pts[0].split(',')[0];
-      var lastX = pts[pts.length - 1].split(',')[0];
-      elArea.setAttribute('d', 'M ' + firstX + ',88 L ' + pts.join(' L ') + ' L ' + lastX + ',88 Z');
+    elPoly.setAttribute('points', pts.join(' '));
+    if (vals.length >= 2) {
+      var x0 = pts[0].split(',')[0];
+      var xN = pts[pts.length - 1].split(',')[0];
+      elArea.setAttribute('d', 'M ' + x0 + ',108 L ' + pts.join(' L ') + ' L ' + xN + ',108 Z');
     } else {
       elArea.setAttribute('d', '');
     }
+    var avgY = Math.round(100 - ((meanVal - yMin) / (yMax - yMin)) * 84);
+    elAvgLine.setAttribute('y1', String(avgY));
+    elAvgLine.setAttribute('y2', String(avgY));
+    elAvgLine.setAttribute('opacity', '0.8');
   }
 
-  async function sendPing(seq) {
-    var start = performance.now();
-    var resp = await fetch('/api/ping?lb=' + Date.now() + '_' + seq, { cache: 'no-store' });
-    var cost = performance.now() - start;
-    if (!resp.ok) throw new Error('status ' + resp.status);
-    return cost;
-  }
-
-  async function runBenchmark() {
-    elStart.disabled = true;
-    elStart.textContent = '采样中...';
-    elStatus.textContent = '正在建立安全连接并预热测试通道...';
-    elPills.innerHTML = '';
-    elCounter.textContent = '0 / ' + TOTAL + ' 次';
-    drawSparkline([]);
-
-    var good = [];
-    var okCount = 0;
-
-    try {
-      try { await sendPing('init'); } catch (_) {}
-
-      for (var i = 0; i < TOTAL; i++) {
-        elStatus.textContent = '正在执行第 ' + (i + 1) + ' / ' + TOTAL + ' 轮连通性探测...';
-        var pill = document.createElement('span');
-        pill.className = 'lb-pill';
-        var idxText = '#' + String(i + 1).padStart(2, '0');
-
-        try {
-          var ms = await sendPing(String(i + 1));
-          okCount++;
-          good.push(ms);
-          pill.classList.add('ok');
-          pill.textContent = idxText + ' ' + ms.toFixed(1) + 'ms';
-        } catch (_) {
-          pill.classList.add('err');
-          pill.textContent = idxText + ' 超时';
-        }
-
-        elPills.appendChild(pill);
-        elCounter.textContent = (i + 1) + ' / ' + TOTAL + ' 次';
-        drawSparkline(good);
-
-        if (good.length > 0) {
-          var sorted = good.slice().sort(function (a, b) { return a - b; });
-          var avg = good.reduce(function (a, b) { return a + b; }, 0) / good.length;
-          var p95Idx = Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95));
-          var jSum = 0;
-          for (var j = 1; j < good.length; j++) jSum += Math.abs(good[j] - good[j - 1]);
-          var jitter = good.length > 1 ? jSum / (good.length - 1) : 0;
-
-          elAvg.textContent = avg.toFixed(1);
-          elMin.textContent = sorted[0].toFixed(1);
-          elP95.textContent = sorted[p95Idx].toFixed(1);
-          elJit.textContent = jitter.toFixed(1);
-        }
-        elOk.textContent = Math.round((okCount / (i + 1)) * 100).toString();
-        if (i < TOTAL - 1) await sleep(50);
-      }
-
-      if (good.length > 0) {
-        var nowStr = new Date().toLocaleTimeString('zh-CN', { hour12: false });
-        elStatus.textContent = '基准测速完成 (' + nowStr + ') · 链路运行平稳';
-      } else {
-        elStatus.textContent = '探测未收到应答，请检查网络环境后重试';
-      }
-    } catch (err) {
-      elStatus.textContent = '测试中断：' + (err && err.message ? err.message : '连接失败');
-    } finally {
-      elStart.disabled = false;
-      elStart.textContent = '重新测速';
+  function setGradeBadge(avg, jit, loss) {
+    elGrade.className = 'ac-grade-pill';
+    if (loss > 20 || avg >= 200) {
+      elGrade.classList.add('bad');
+      elGrade.textContent = '延迟偏高';
+    } else if (loss > 0 || avg >= 100 || jit >= 30) {
+      elGrade.classList.add('mid');
+      elGrade.textContent = '流畅稳定';
+    } else {
+      elGrade.classList.add('ok');
+      elGrade.textContent = '极速响应';
     }
   }
 
-  elStart.addEventListener('click', runBenchmark);
+  async function doProbe(tag) {
+    var t0 = performance.now();
+    var res = await fetch('/api/ping?ac=' + Date.now() + '_' + tag, { cache: 'no-store' });
+    var ms = performance.now() - t0;
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    return ms;
+  }
+
+  async function startTest() {
+    elRun.disabled = true;
+    elRun.textContent = '正在测速...';
+    elGrade.className = 'ac-grade-pill';
+    elGrade.textContent = '采样中';
+    elLogs.innerHTML = '';
+    elProg.textContent = '0 / ' + PROBE_COUNT;
+    elStatus.textContent = '正在建立安全测试连接...';
+    renderWave([], 0);
+
+    var okVals = [];
+    var misses = 0;
+
+    try {
+      try { await doProbe('pre'); } catch (_) {}
+
+      for (var i = 0; i < PROBE_COUNT; i++) {
+        elStatus.textContent = '正在执行第 ' + (i + 1) + ' / ' + PROBE_COUNT + ' 轮免费公益测速...';
+        var chip = document.createElement('span');
+        chip.className = 'ac-chip';
+        var seq = '#' + String(i + 1).padStart(2, '0');
+        try {
+          var rtt = await doProbe(String(i + 1));
+          okVals.push(rtt);
+          chip.classList.add('hit');
+          chip.textContent = seq + ' ' + rtt.toFixed(1) + 'ms';
+        } catch (_) {
+          misses++;
+          chip.classList.add('miss');
+          chip.textContent = seq + ' 超时';
+        }
+        elLogs.appendChild(chip);
+        elProg.textContent = (i + 1) + ' / ' + PROBE_COUNT;
+
+        var lossPct = Math.round((misses / (i + 1)) * 100);
+        elLoss.textContent = String(lossPct);
+
+        if (okVals.length > 0) {
+          var sorted = okVals.slice().sort(function (a, b) { return a - b; });
+          var mean = okVals.reduce(function (a, b) { return a + b; }, 0) / okVals.length;
+          var p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))];
+          var jd = 0;
+          for (var j = 1; j < okVals.length; j++) jd += Math.abs(okVals[j] - okVals[j - 1]);
+          var jit = okVals.length > 1 ? jd / (okVals.length - 1) : 0;
+
+          elAvg.textContent = mean.toFixed(1);
+          elMin.textContent = sorted[0].toFixed(1);
+          elP95.textContent = p95.toFixed(1);
+          elJit.textContent = jit.toFixed(1);
+          renderMeter(mean);
+          renderWave(okVals, mean);
+        }
+        if (i < PROBE_COUNT - 1) await pause(50);
+      }
+
+      var finalLoss = Math.round((misses / PROBE_COUNT) * 100);
+      if (okVals.length > 0) {
+        var finalAvg = okVals.reduce(function (a, b) { return a + b; }, 0) / okVals.length;
+        var fj = 0;
+        for (var m = 1; m < okVals.length; m++) fj += Math.abs(okVals[m] - okVals[m - 1]);
+        var finalJit = okVals.length > 1 ? fj / (okVals.length - 1) : 0;
+        setGradeBadge(finalAvg, finalJit, finalLoss);
+        elStatus.textContent = '测速完成 (' + new Date().toLocaleTimeString('zh-CN', { hour12: false }) + ') · 公益链路运行良好';
+      } else {
+        elGrade.className = 'ac-grade-pill bad';
+        elGrade.textContent = '节点不可达';
+        elStatus.textContent = '未收到测速响应，请检查当前网络环境';
+      }
+    } catch (e) {
+      elStatus.textContent = '测速中断：' + (e && e.message ? e.message : '连接异常');
+    } finally {
+      elRun.disabled = false;
+      elRun.textContent = '再次测速';
+    }
+  }
+
+  elRun.addEventListener('click', startTest);
 })();
 </script>
 </body>
@@ -1137,737 +1171,651 @@ HTML_EOF
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>68SpeeTest · 宽带延迟与线路测速 | 68speetest.com</title>
+<title>爱测速-免费公益的网速测试 | lovespeedtest.com</title>
 <style>
   :root {
-    --fp-canvas: #f3f6f8;
-    --fp-surface: #ffffff;
-    --fp-subtle: #f8fafc;
-    --fp-line: #e2e8f0;
-    --fp-line-strong: #cbd5e1;
-    --fp-ink: #0f172a;
-    --fp-ink-2: #475569;
-    --fp-ink-3: #64748b;
-    --fp-brand: #0f766e;
-    --fp-brand-bright: #14b8a6;
-    --fp-brand-soft: #ecfdf5;
-    --fp-amber: #d97706;
-    --fp-amber-soft: #fffbeb;
-    --fp-coral: #c2410c;
-    --fp-coral-soft: #fff7ed;
-    --fp-radius: 16px;
-    --fp-shadow: 0 12px 32px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --ls-sky: #f0f7ff;
+    --ls-rose-tint: #fff1f4;
+    --ls-card: #ffffff;
+    --ls-soft: #f8fafc;
+    --ls-border: #e4ebf5;
+    --ls-ink: #132238;
+    --ls-sub: #54667e;
+    --ls-muted: #7b8da6;
+    --ls-rose: #e11d48;
+    --ls-rose-soft: #ffe4e8;
+    --ls-blue: #0284c7;
+    --ls-blue-soft: #e0f2fe;
+    --ls-green: #059669;
+    --ls-green-soft: #d1fae5;
+    --ls-amber: #d97706;
+    --ls-amber-soft: #fef3c7;
   }
   *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
   body {
     min-height: 100vh;
-    font-family: "Inter", "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
-    color: var(--fp-ink);
+    font-family: "PingFang SC", "HarmonyOS Sans SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, sans-serif;
+    color: var(--ls-ink);
     background:
-      radial-gradient(900px 420px at 12% -5%, rgba(20, 184, 166, 0.11), transparent 60%),
-      radial-gradient(760px 380px at 92% 0%, rgba(14, 165, 233, 0.08), transparent 58%),
-      var(--fp-canvas);
-    display: flex;
-    flex-direction: column;
-    line-height: 1.5;
+      radial-gradient(680px 360px at 18% 0%, var(--ls-rose-tint), transparent 65%),
+      radial-gradient(740px 420px at 88% 8%, #dbeafe, transparent 62%),
+      var(--ls-sky);
+    line-height: 1.55;
     -webkit-font-smoothing: antialiased;
   }
-  .fp-shell {
-    width: 100%;
-    max-width: 980px;
+  .ls-page {
+    max-width: 880px;
     margin: 0 auto;
-    padding: 28px 20px 36px;
-    flex: 1;
+    padding: 32px 18px 42px;
     display: flex;
     flex-direction: column;
-    gap: 22px;
+    gap: 20px;
   }
-  .fp-topbar {
+  .ls-head {
+    text-align: center;
     display: flex;
+    flex-direction: column;
     align-items: center;
-    justify-content: space-between;
-    gap: 14px;
-    flex-wrap: wrap;
-    padding: 14px 20px;
-    background: var(--fp-surface);
-    border: 1px solid var(--fp-line);
-    border-radius: var(--fp-radius);
-    box-shadow: var(--fp-shadow);
+    gap: 10px;
   }
-  .fp-brand {
-    display: flex;
-    align-items: center;
-    gap: 11px;
-  }
-  .fp-logo {
-    width: 34px;
-    height: 34px;
-    border-radius: 10px;
-    background: linear-gradient(135deg, var(--fp-brand), var(--fp-brand-bright));
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-  }
-  .fp-brand-text strong {
-    display: block;
-    font-size: 16px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
-  }
-  .fp-brand-text span {
-    display: block;
-    font-size: 12px;
-    color: var(--fp-ink-3);
-  }
-  .fp-chips {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .fp-chip {
+  .ls-brand-pill {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    padding: 5px 11px;
+    gap: 8px;
+    padding: 6px 14px;
     border-radius: 999px;
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--fp-ink-2);
-    background: var(--fp-subtle);
-    border: 1px solid var(--fp-line);
+    background: var(--ls-card);
+    border: 1px solid var(--ls-border);
+    box-shadow: 0 4px 14px rgba(19, 34, 56, 0.05);
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ls-rose);
+  }
+  .ls-head h1 {
+    font-size: 26px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    color: var(--ls-ink);
+  }
+  .ls-head-sub {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--ls-sub);
+  }
+  .ls-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.85);
+    border: 1px solid var(--ls-border);
     font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+    font-size: 12px;
+    color: var(--ls-ink);
   }
-  .fp-chip.online {
-    color: var(--fp-brand);
-    background: var(--fp-brand-soft);
-    border-color: rgba(15, 118, 110, 0.22);
+  .ls-tag-ok {
+    background: var(--ls-green-soft);
+    border-color: rgba(5, 150, 105, 0.25);
+    color: var(--ls-green);
+    font-family: inherit;
+    font-weight: 600;
   }
-  .fp-pulse-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--fp-brand-bright);
-    box-shadow: 0 0 0 3px rgba(20, 184, 166, 0.2);
-  }
-  .fp-grid {
-    display: grid;
-    grid-template-columns: 1.08fr 0.92fr;
-    gap: 20px;
-    align-items: stretch;
-  }
-  @media (max-width: 820px) {
-    .fp-grid { grid-template-columns: 1fr; }
-  }
-  .fp-card {
-    background: var(--fp-surface);
-    border: 1px solid var(--fp-line);
-    border-radius: var(--fp-radius);
-    box-shadow: var(--fp-shadow);
-    padding: 24px;
-  }
-  .fp-stage {
+  .ls-board {
+    background: var(--ls-card);
+    border: 1px solid var(--ls-border);
+    border-radius: 24px;
+    box-shadow: 0 18px 46px rgba(19, 34, 56, 0.07);
+    padding: 28px 26px;
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
-    gap: 18px;
+    gap: 24px;
   }
-  .fp-tabs {
-    display: inline-grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px;
-    padding: 4px;
-    background: var(--fp-subtle);
-    border: 1px solid var(--fp-line);
-    border-radius: 12px;
-    width: 100%;
+  .ls-center-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
   }
-  .fp-tab {
-    border: none;
-    background: transparent;
-    color: var(--fp-ink-2);
-    font-size: 13px;
-    font-weight: 600;
-    padding: 9px 12px;
-    border-radius: 9px;
-    cursor: pointer;
-    transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
-  }
-  .fp-tab.active {
-    background: var(--fp-surface);
-    color: var(--fp-brand);
-    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.08);
-  }
-  .fp-pane { display: none; flex-direction: column; align-items: center; gap: 16px; }
-  .fp-pane.active { display: flex; }
-  .fp-dial-wrap {
-    width: 100%;
-    max-width: 300px;
-    margin: 6px auto 0;
+  .ls-ring-box {
     position: relative;
+    width: 224px;
+    height: 224px;
+    display: grid;
+    place-items: center;
   }
-  .fp-dial-svg { width: 100%; height: auto; display: block; overflow: visible; }
-  .fp-dial-readout {
+  .ls-ring-svg {
     position: absolute;
-    left: 0;
-    right: 0;
-    bottom: 16px;
-    text-align: center;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    transform: rotate(135deg);
   }
-  .fp-dial-num {
+  .ls-ring-core {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 4px;
+  }
+  .ls-ring-val {
     font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    font-size: 42px;
-    font-weight: 700;
-    letter-spacing: -0.03em;
-    color: var(--fp-ink);
-    line-height: 1.05;
+    font-size: 44px;
+    font-weight: 800;
+    letter-spacing: -0.04em;
+    line-height: 1;
+    color: var(--ls-ink);
     font-variant-numeric: tabular-nums;
   }
-  .fp-dial-unit {
-    font-size: 13px;
+  .ls-ring-unit {
+    font-size: 12.5px;
     font-weight: 600;
-    color: var(--fp-ink-3);
-    margin-left: 3px;
+    color: var(--ls-muted);
   }
-  .fp-dial-caption {
+  .ls-ring-badge {
     margin-top: 4px;
-    font-size: 12px;
-    color: var(--fp-ink-3);
-  }
-  .fp-scale-row {
-    width: 100%;
-    max-width: 264px;
-    display: flex;
-    justify-content: space-between;
-    font-size: 11px;
-    color: var(--fp-ink-3);
-    font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    margin-top: -10px;
-  }
-  .fp-state-line {
-    font-size: 13px;
-    color: var(--fp-ink-2);
-    text-align: center;
-    min-height: 20px;
-  }
-  .fp-primary-btn {
-    width: 100%;
-    max-width: 280px;
-    border: none;
-    border-radius: 12px;
-    padding: 13px 22px;
-    font-size: 14px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11.5px;
     font-weight: 600;
+    background: var(--ls-soft);
+    color: var(--ls-sub);
+    border: 1px solid var(--ls-border);
+  }
+  .ls-ring-badge.fast { background: var(--ls-green-soft); color: var(--ls-green); border-color: rgba(5, 150, 105, 0.25); }
+  .ls-ring-badge.normal { background: var(--ls-amber-soft); color: var(--ls-amber); border-color: rgba(217, 119, 6, 0.25); }
+  .ls-ring-badge.warn { background: var(--ls-rose-soft); color: var(--ls-rose); border-color: rgba(225, 29, 72, 0.25); }
+  .ls-stages {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .ls-step {
+    font-size: 12px;
+    padding: 4px 11px;
+    border-radius: 999px;
+    background: var(--ls-soft);
+    color: var(--ls-muted);
+    border: 1px solid var(--ls-border);
+    transition: all 0.2s ease;
+  }
+  .ls-step.now {
+    background: var(--ls-blue-soft);
+    color: var(--ls-blue);
+    border-color: rgba(2, 132, 199, 0.28);
+    font-weight: 600;
+  }
+  .ls-step.done {
+    background: var(--ls-green-soft);
+    color: var(--ls-green);
+    border-color: rgba(5, 150, 105, 0.24);
+  }
+  .ls-actions {
+    display: flex;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+  .ls-go-btn {
+    border: none;
+    border-radius: 999px;
+    padding: 13px 36px;
+    font-size: 15px;
+    font-weight: 700;
     color: #ffffff;
-    background: linear-gradient(135deg, #0f766e, #0d9488);
-    box-shadow: 0 8px 20px rgba(15, 118, 110, 0.24);
+    background: linear-gradient(135deg, #e11d48, #f43f5e);
+    box-shadow: 0 10px 24px rgba(225, 29, 72, 0.26);
     cursor: pointer;
     transition: transform 0.14s ease, box-shadow 0.14s ease, opacity 0.14s ease;
   }
-  .fp-primary-btn:hover:not(:disabled) {
+  .ls-go-btn:hover:not(:disabled) {
     transform: translateY(-1px);
-    box-shadow: 0 10px 24px rgba(15, 118, 110, 0.3);
+    box-shadow: 0 12px 28px rgba(225, 29, 72, 0.34);
   }
-  .fp-primary-btn:disabled { opacity: 0.6; cursor: not-allowed; }
-  .fp-gate-box {
-    width: 100%;
-    padding: 18px;
-    border-radius: 12px;
-    background: var(--fp-subtle);
-    border: 1px dashed var(--fp-line-strong);
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-    margin: 12px 0;
-  }
-  .fp-gate-box h2 {
-    font-size: 15px;
+  .ls-go-btn:disabled { opacity: 0.6; cursor: not-allowed; }
+  .ls-sub-btn {
+    border: 1px solid var(--ls-border);
+    border-radius: 999px;
+    padding: 12px 22px;
+    font-size: 13.5px;
     font-weight: 600;
-    color: var(--fp-ink);
-  }
-  .fp-gate-box p {
-    font-size: 13px;
-    color: var(--fp-ink-2);
-  }
-  .fp-gate-form {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .fp-input {
-    flex: 1;
-    min-width: 170px;
-    padding: 10px 12px;
-    border-radius: 10px;
-    border: 1px solid var(--fp-line-strong);
-    background: var(--fp-surface);
-    color: var(--fp-ink);
-    font-size: 13px;
-    outline: none;
-  }
-  .fp-input:focus {
-    border-color: var(--fp-brand);
-    box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.12);
-  }
-  .fp-gate-submit {
-    border: none;
-    border-radius: 10px;
-    padding: 10px 16px;
-    font-size: 13px;
-    font-weight: 600;
-    color: #ffffff;
-    background: var(--fp-ink);
+    color: var(--ls-sub);
+    background: var(--ls-soft);
     cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease;
   }
-  .fp-gate-submit:hover { opacity: 0.9; }
-  .fp-gate-msg {
-    display: none;
-    font-size: 12.5px;
-    color: var(--fp-coral);
-    background: var(--fp-coral-soft);
-    border: 1px solid rgba(194, 65, 12, 0.22);
-    border-radius: 9px;
-    padding: 9px 12px;
+  .ls-sub-btn:hover { background: #eef2f7; color: var(--ls-ink); }
+  .ls-status-tip {
+    font-size: 13px;
+    color: var(--ls-sub);
+    text-align: center;
+    min-height: 20px;
   }
-  .fp-side {
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-  }
-  .fp-kpis {
+  .ls-ribbon {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 12px;
   }
-  .fp-kpi {
-    background: var(--fp-subtle);
-    border: 1px solid var(--fp-line);
-    border-radius: 12px;
+  @media (max-width: 640px) {
+    .ls-ribbon { grid-template-columns: repeat(2, 1fr); }
+  }
+  .ls-stat {
+    background: var(--ls-soft);
+    border: 1px solid var(--ls-border);
+    border-radius: 16px;
     padding: 14px 16px;
+    text-align: center;
   }
-  .fp-kpi-label {
-    font-size: 12px;
-    color: var(--fp-ink-3);
-    font-weight: 500;
-  }
-  .fp-kpi-val {
+  .ls-stat-k { font-size: 12px; color: var(--ls-muted); }
+  .ls-stat-v {
     margin-top: 6px;
     font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    font-size: 23px;
+    font-size: 24px;
     font-weight: 700;
-    color: var(--fp-ink);
+    color: var(--ls-ink);
     font-variant-numeric: tabular-nums;
   }
-  .fp-kpi-val small {
-    font-size: 12px;
-    font-weight: 500;
-    color: var(--fp-ink-3);
-    margin-left: 3px;
+  .ls-stat-v small { font-size: 12px; color: var(--ls-muted); font-weight: 500; margin-left: 2px; }
+  .ls-series {
+    background: var(--ls-soft);
+    border: 1px solid var(--ls-border);
+    border-radius: 16px;
+    padding: 16px 18px;
   }
-  .fp-chart-card {
-    background: var(--fp-subtle);
-    border: 1px solid var(--fp-line);
-    border-radius: 12px;
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-  .fp-chart-head {
+  .ls-series-top {
     display: flex;
     justify-content: space-between;
     align-items: center;
-    gap: 8px;
-  }
-  .fp-chart-head span {
+    margin-bottom: 12px;
     font-size: 12.5px;
-    font-weight: 600;
-    color: var(--fp-ink-2);
+    color: var(--ls-sub);
+    gap: 8px;
+    flex-wrap: wrap;
   }
-  .fp-grade {
-    font-size: 11.5px;
-    font-weight: 600;
-    padding: 3px 9px;
-    border-radius: 999px;
-    background: var(--fp-surface);
-    border: 1px solid var(--fp-line);
-    color: var(--fp-ink-3);
-  }
-  .fp-grade.good { color: var(--fp-brand); background: var(--fp-brand-soft); border-color: rgba(15, 118, 110, 0.25); }
-  .fp-grade.mid { color: var(--fp-amber); background: var(--fp-amber-soft); border-color: rgba(217, 119, 6, 0.25); }
-  .fp-grade.slow { color: var(--fp-coral); background: var(--fp-coral-soft); border-color: rgba(194, 65, 12, 0.25); }
-  .fp-bars {
-    height: 76px;
+  .ls-caps {
     display: grid;
     grid-template-columns: repeat(10, 1fr);
-    gap: 6px;
+    gap: 8px;
+    height: 78px;
     align-items: end;
-    padding-top: 8px;
   }
-  .fp-bar-col {
+  .ls-cap-slot {
     height: 100%;
     display: flex;
-    align-items: flex-end;
-    background: rgba(226, 232, 240, 0.45);
-    border-radius: 6px;
-    overflow: hidden;
+    flex-direction: column;
+    justify-content: flex-end;
+    align-items: center;
+    gap: 4px;
   }
-  .fp-bar-fill {
+  .ls-cap-bar {
     width: 100%;
-    height: 10%;
-    background: #cbd5e1;
-    border-radius: 6px 6px 2px 2px;
+    max-width: 28px;
+    height: 14%;
+    border-radius: 999px;
+    background: #dbe4f0;
     transition: height 0.24s ease, background 0.24s ease;
   }
-  .fp-meta {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 10px 14px;
-    padding-top: 12px;
-    border-top: 1px solid var(--fp-line);
-    font-size: 12px;
-  }
-  .fp-meta dt { color: var(--fp-ink-3); }
-  .fp-meta dd {
-    color: var(--fp-ink);
-    font-weight: 600;
-    margin-top: 2px;
+  .ls-cap-idx {
     font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-    word-break: break-all;
+    font-size: 10px;
+    color: var(--ls-muted);
   }
-  .fp-foot {
+  .ls-fairbox {
+    display: none;
+    border-radius: 16px;
+    border: 1px dashed #fda4af;
+    background: #fff5f7;
+    padding: 16px 18px;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .ls-fairbox.show { display: flex; }
+  .ls-fairbox p { font-size: 13px; color: var(--ls-sub); }
+  .ls-fair-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .ls-fair-in {
+    flex: 1;
+    min-width: 190px;
+    padding: 9px 13px;
+    border-radius: 10px;
+    border: 1px solid #fecdd3;
+    background: #ffffff;
+    color: var(--ls-ink);
+    font-size: 13px;
+    outline: none;
+  }
+  .ls-fair-in:focus { border-color: var(--ls-rose); }
+  .ls-fair-btn {
+    border: none;
+    border-radius: 10px;
+    padding: 9px 18px;
+    background: var(--ls-ink);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .ls-fair-msg {
+    display: none;
+    font-size: 12.5px;
+    color: var(--ls-rose);
+    font-weight: 500;
+  }
+  .ls-foot {
     text-align: center;
-    font-size: 12px;
-    color: var(--fp-ink-3);
-    padding: 4px 8px;
+    font-size: 12.5px;
+    color: var(--ls-muted);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
   }
 </style>
 </head>
 <body>
-  <div class="fp-shell">
-    <header class="fp-topbar">
-      <div class="fp-brand">
-        <div class="fp-logo" aria-hidden="true" style="color:#ffffff;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-weight:800;font-size:15px;letter-spacing:-0.04em;">68</div>
-        <div class="fp-brand-text">
-          <strong>68SpeeTest 线路测速</strong>
-          <span>68speetest.com · 宽带往返延迟与链路抖动诊断</span>
-        </div>
+  <div class="ls-page">
+    <header class="ls-head">
+      <div class="ls-brand-pill">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="#e11d48" aria-hidden="true">
+          <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z" />
+        </svg>
+        <span>lovespeedtest.com</span>
       </div>
-      <div class="fp-chips">
-        <span class="fp-chip online"><span class="fp-pulse-dot"></span>探针就绪</span>
-        <span class="fp-chip" id="fpHostChip">检测中...</span>
-        <span class="fp-chip" id="fpProtoChip">HTTPS</span>
+      <h1>爱测速-免费公益的网速测试</h1>
+      <div class="ls-head-sub">
+        <span class="ls-tag ls-tag-ok">公益节点在线</span>
+        <span class="ls-tag" id="lsHostTag">lovespeedtest.com</span>
+        <span class="ls-tag" id="lsProtoTag">HTTPS</span>
       </div>
     </header>
 
-    <main class="fp-grid">
-      <section class="fp-card fp-stage">
-        <div class="fp-tabs" role="tablist">
-          <button type="button" class="fp-tab active" data-fp-tab="latency" aria-selected="true">延迟与稳定性</button>
-          <button type="button" class="fp-tab" data-fp-tab="bandwidth" aria-selected="false">全速带宽压测</button>
+    <main class="ls-board">
+      <section class="ls-center-stage">
+        <div class="ls-ring-box">
+          <svg class="ls-ring-svg" viewBox="0 0 220 220" aria-label="延迟环形表盘">
+            <defs>
+              <linearGradient id="lsRingGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+                <stop offset="0%" stop-color="#0284c7" />
+                <stop offset="100%" stop-color="#e11d48" />
+              </linearGradient>
+            </defs>
+            <circle cx="110" cy="110" r="92" fill="none" stroke="#e8eff8" stroke-width="14" stroke-linecap="round" stroke-dasharray="433.54 578.05" />
+            <circle id="lsRingArc" cx="110" cy="110" r="92" fill="none" stroke="url(#lsRingGrad)" stroke-width="14" stroke-linecap="round" stroke-dasharray="0 578.05" style="transition: stroke-dasharray 0.28s ease;" />
+          </svg>
+          <div class="ls-ring-core">
+            <span class="ls-ring-val" id="lsMainMs">--</span>
+            <span class="ls-ring-unit">平均延迟 (ms)</span>
+            <span class="ls-ring-badge" id="lsQualityBadge">等待测速</span>
+          </div>
         </div>
 
-        <div class="fp-pane active" id="fpPaneLatency">
-          <div class="fp-dial-wrap">
-            <svg class="fp-dial-svg" viewBox="0 0 260 155" aria-label="平均延迟仪表盘">
-              <defs>
-                <linearGradient id="fpArcGrad" x1="0%" y1="0%" x2="100%" y2="0%">
-                  <stop offset="0%" stop-color="#14b8a6" />
-                  <stop offset="100%" stop-color="#0f766e" />
-                </linearGradient>
-              </defs>
-              <path d="M 28 134 A 102 102 0 0 1 232 134" fill="none" stroke="#e2e8f0" stroke-width="14" stroke-linecap="round" />
-              <path id="fpArc" d="M 28 134 A 102 102 0 0 1 232 134" fill="none" stroke="url(#fpArcGrad)" stroke-width="14" stroke-linecap="round" stroke-dasharray="320.44" stroke-dashoffset="320.44" style="transition: stroke-dashoffset 0.28s ease, stroke 0.25s ease;" />
-            </svg>
-            <div class="fp-dial-readout">
-              <div><span class="fp-dial-num" id="fpMainVal">--</span><span class="fp-dial-unit">ms</span></div>
-              <div class="fp-dial-caption">平均往返延迟</div>
-            </div>
-          </div>
-          <div class="fp-scale-row">
-            <span>0 ms</span>
-            <span>125 ms</span>
-            <span>250+ ms</span>
-          </div>
-          <p class="fp-state-line" id="fpStateLine">点击下方按钮启动 10 轮轻量级无损链路测速</p>
-          <button type="button" class="fp-primary-btn" id="fpRunBtn">开始线路测速</button>
+        <div class="ls-stages">
+          <span class="ls-step" id="lsStep1">1. 链路握手</span>
+          <span class="ls-step" id="lsStep2">2. 多轮往返采样</span>
+          <span class="ls-step" id="lsStep3">3. 稳定性评估</span>
         </div>
 
-        <div class="fp-pane" id="fpPaneBandwidth">
-          <div class="fp-gate-box">
-            <h2>大带宽吞吐压测入口</h2>
-            <p>为避免公共接入点带宽被恶意占满，下行/上行并发压测仅面向已授权的运维诊断凭证开放。普通用户请使用「延迟与稳定性」完成实时线路体检。</p>
-            <form class="fp-gate-form" id="fpAuthForm">
-              <input class="fp-input" id="fpKeyInput" type="password" placeholder="请输入内部测速授权码 (Access Key)" autocomplete="off" />
-              <button type="submit" class="fp-gate-submit">校验凭证</button>
-            </form>
-            <div class="fp-gate-msg" id="fpGateMsg"></div>
-          </div>
+        <div class="ls-actions">
+          <button type="button" class="ls-go-btn" id="lsStartBtn">开始公益测速</button>
+          <button type="button" class="ls-sub-btn" id="lsBwBtn">带宽压测模式</button>
+        </div>
+
+        <p class="ls-status-tip" id="lsTipText">点击「开始公益测速」，即刻检测当前网络的延迟与稳定性</p>
+      </section>
+
+      <section class="ls-fairbox" id="lsFairBox">
+        <p><strong>公益带宽保护提示：</strong>爱测速（lovespeedtest.com）由公益节点提供免费网络测试服务。为避免带宽资源被脚本恶意占满，全速大带宽压测需输入公益维护口令；日常网络体检请直接使用上方标准延迟与抖动测速。</p>
+        <form class="ls-fair-row" id="lsFairForm">
+          <input class="ls-fair-in" id="lsFairInput" type="password" placeholder="请输入公益维护口令 (Maintainer Passkey)" autocomplete="off" />
+          <button type="submit" class="ls-fair-btn">验证口令</button>
+        </form>
+        <div class="ls-fair-msg" id="lsFairMsg"></div>
+      </section>
+
+      <section class="ls-ribbon">
+        <div class="ls-stat">
+          <div class="ls-stat-k">最低延迟</div>
+          <div class="ls-stat-v"><span id="lsMinMs">--</span><small>ms</small></div>
+        </div>
+        <div class="ls-stat">
+          <div class="ls-stat-k">最高延迟</div>
+          <div class="ls-stat-v"><span id="lsMaxMs">--</span><small>ms</small></div>
+        </div>
+        <div class="ls-stat">
+          <div class="ls-stat-k">网络抖动</div>
+          <div class="ls-stat-v"><span id="lsJitMs">--</span><small>ms</small></div>
+        </div>
+        <div class="ls-stat">
+          <div class="ls-stat-k">连通率</div>
+          <div class="ls-stat-v"><span id="lsReachPct">--</span><small>%</small></div>
         </div>
       </section>
 
-      <section class="fp-card fp-side">
-        <div class="fp-kpis">
-          <div class="fp-kpi">
-            <div class="fp-kpi-label">最低延迟</div>
-            <div class="fp-kpi-val"><span id="fpMin">--</span><small>ms</small></div>
-          </div>
-          <div class="fp-kpi">
-            <div class="fp-kpi-label">峰值延迟</div>
-            <div class="fp-kpi-val"><span id="fpMax">--</span><small>ms</small></div>
-          </div>
-          <div class="fp-kpi">
-            <div class="fp-kpi-label">抖动幅度</div>
-            <div class="fp-kpi-val"><span id="fpJitter">--</span><small>ms</small></div>
-          </div>
-          <div class="fp-kpi">
-            <div class="fp-kpi-label">丢包率</div>
-            <div class="fp-kpi-val"><span id="fpLoss">--</span><small>%</small></div>
-          </div>
+      <section class="ls-series">
+        <div class="ls-series-top">
+          <span><strong>实时探测记录</strong>（10 轮采样）</span>
+          <span id="lsTimeMark">上次测试：尚未执行</span>
         </div>
-
-        <div class="fp-chart-card">
-          <div class="fp-chart-head">
-            <span>逐轮采样波形</span>
-            <span class="fp-grade" id="fpGrade">等待测试</span>
-          </div>
-          <div class="fp-bars" id="fpBars"></div>
-        </div>
-
-        <dl class="fp-meta">
-          <div>
-            <dt>测速接入点</dt>
-            <dd id="fpMetaHost">--</dd>
-          </div>
-          <div>
-            <dt>安全传输层</dt>
-            <dd id="fpMetaProto">--</dd>
-          </div>
-          <div>
-            <dt>采样进度</dt>
-            <dd id="fpMetaRound">0 / 10 轮</dd>
-          </div>
-          <div>
-            <dt>最近完成时间</dt>
-            <dd id="fpMetaTime">尚未测试</dd>
-          </div>
-        </dl>
+        <div class="ls-caps" id="lsCaps"></div>
       </section>
     </main>
 
-    <footer class="fp-foot">
-      © 68speetest.com · 68SpeeTest 轻量级 HTTP/TLS 响应测速接口
+    <footer class="ls-foot">
+      <span>爱测速-免费公益的网速测试 · lovespeedtest.com</span>
+      <span>面向大众免费开放的轻量级线路延迟与抖动检测服务</span>
     </footer>
   </div>
 
 <script>
 (function () {
-  var ROUNDS = 10;
-  var ARC_LEN = 320.44;
-  var host = window.location.hostname || '68speetest.com';
-  var proto = window.location.protocol.replace(':', '').toUpperCase();
+  var TOTAL_STEPS = 10;
+  var FULL_ARC = 433.54;
+  var CIRCUM = 578.05;
+  var hostName = window.location.hostname || 'lovespeedtest.com';
+  var schemeName = window.location.protocol.replace(':', '').toUpperCase();
 
-  var elHostChip = document.getElementById('fpHostChip');
-  var elProtoChip = document.getElementById('fpProtoChip');
-  var elMetaHost = document.getElementById('fpMetaHost');
-  var elMetaProto = document.getElementById('fpMetaProto');
-  var elMetaRound = document.getElementById('fpMetaRound');
-  var elMetaTime = document.getElementById('fpMetaTime');
-  var elArc = document.getElementById('fpArc');
-  var elMainVal = document.getElementById('fpMainVal');
-  var elState = document.getElementById('fpStateLine');
-  var elRunBtn = document.getElementById('fpRunBtn');
-  var elMin = document.getElementById('fpMin');
-  var elMax = document.getElementById('fpMax');
-  var elJitter = document.getElementById('fpJitter');
-  var elLoss = document.getElementById('fpLoss');
-  var elGrade = document.getElementById('fpGrade');
-  var elBars = document.getElementById('fpBars');
-  var elAuthForm = document.getElementById('fpAuthForm');
-  var elKeyInput = document.getElementById('fpKeyInput');
-  var elGateMsg = document.getElementById('fpGateMsg');
+  var elHost = document.getElementById('lsHostTag');
+  var elProto = document.getElementById('lsProtoTag');
+  var elRing = document.getElementById('lsRingArc');
+  var elMain = document.getElementById('lsMainMs');
+  var elQuality = document.getElementById('lsQualityBadge');
+  var elStep1 = document.getElementById('lsStep1');
+  var elStep2 = document.getElementById('lsStep2');
+  var elStep3 = document.getElementById('lsStep3');
+  var elStart = document.getElementById('lsStartBtn');
+  var elBwBtn = document.getElementById('lsBwBtn');
+  var elTip = document.getElementById('lsTipText');
+  var elFairBox = document.getElementById('lsFairBox');
+  var elFairForm = document.getElementById('lsFairForm');
+  var elFairInput = document.getElementById('lsFairInput');
+  var elFairMsg = document.getElementById('lsFairMsg');
+  var elMin = document.getElementById('lsMinMs');
+  var elMax = document.getElementById('lsMaxMs');
+  var elJit = document.getElementById('lsJitMs');
+  var elReach = document.getElementById('lsReachPct');
+  var elTime = document.getElementById('lsTimeMark');
+  var elCaps = document.getElementById('lsCaps');
 
-  elHostChip.textContent = host;
-  elProtoChip.textContent = proto + ' / TLS';
-  elMetaHost.textContent = host;
-  elMetaProto.textContent = proto === 'HTTPS' ? 'HTTPS (TLS 加密)' : proto;
+  elHost.textContent = hostName;
+  elProto.textContent = schemeName === 'HTTPS' ? 'HTTPS / TLS' : schemeName;
 
-  var barFills = [];
-  for (var i = 0; i < ROUNDS; i++) {
-    var col = document.createElement('div');
-    col.className = 'fp-bar-col';
-    var fill = document.createElement('div');
-    fill.className = 'fp-bar-fill';
-    col.appendChild(fill);
-    elBars.appendChild(col);
-    barFills.push(fill);
+  var capBars = [];
+  for (var i = 0; i < TOTAL_STEPS; i++) {
+    var slot = document.createElement('div');
+    slot.className = 'ls-cap-slot';
+    var bar = document.createElement('div');
+    bar.className = 'ls-cap-bar';
+    var idx = document.createElement('span');
+    idx.className = 'ls-cap-idx';
+    idx.textContent = String(i + 1);
+    slot.appendChild(bar);
+    slot.appendChild(idx);
+    elCaps.appendChild(slot);
+    capBars.push(bar);
   }
 
-  var tabs = document.querySelectorAll('[data-fp-tab]');
-  tabs.forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var target = btn.getAttribute('data-fp-tab');
-      tabs.forEach(function (t) {
-        var on = t === btn;
-        t.classList.toggle('active', on);
-        t.setAttribute('aria-selected', on ? 'true' : 'false');
-      });
-      document.getElementById('fpPaneLatency').classList.toggle('active', target === 'latency');
-      document.getElementById('fpPaneBandwidth').classList.toggle('active', target === 'bandwidth');
-    });
+  elBwBtn.addEventListener('click', function () {
+    elFairBox.classList.toggle('show');
+    if (elFairBox.classList.contains('show')) elFairInput.focus();
   });
 
-  elAuthForm.addEventListener('submit', function (ev) {
-    ev.preventDefault();
-    var code = (elKeyInput.value || '').trim();
-    elGateMsg.style.display = 'block';
-    if (!code) {
-      elGateMsg.textContent = '请先输入测速授权码后再执行校验。';
+  elFairForm.addEventListener('submit', function (e) {
+    e.preventDefault();
+    var val = (elFairInput.value || '').trim();
+    elFairMsg.style.display = 'block';
+    if (!val) {
+      elFairMsg.textContent = '请先填写维护口令后再提交校验。';
       return;
     }
-    elGateMsg.textContent = '授权码校验失败：68speetest.com 公共测速节点未开放免密高负载压测，请使用标准延迟探测模式。';
-    elKeyInput.value = '';
+    elFairMsg.textContent = '维护口令无效：爱测速公益节点暂未向未授权访客开放大带宽压测，感谢您的理解与支持。';
+    elFairInput.value = '';
   });
 
-  function wait(ms) {
+  function delay(ms) {
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
-  function updateGauge(ms) {
-    var ratio = Math.min(1, Math.max(0.08, ms / 250));
-    elArc.style.strokeDashoffset = (ARC_LEN * (1 - ratio)).toFixed(2);
-    if (ms < 90) {
-      elArc.style.stroke = 'url(#fpArcGrad)';
-    } else if (ms < 180) {
-      elArc.style.stroke = '#d97706';
-    } else {
-      elArc.style.stroke = '#c2410c';
+  function setStage(phase) {
+    var list = [elStep1, elStep2, elStep3];
+    for (var i = 0; i < list.length; i++) {
+      list[i].className = 'ls-step';
+      if (i + 1 < phase) list[i].classList.add('done');
+      else if (i + 1 === phase) list[i].classList.add('now');
     }
   }
 
-  function renderBars(list) {
-    var peak = 120;
-    for (var j = 0; j < list.length; j++) {
-      if (list[j] !== null && list[j] > peak) peak = list[j];
+  function updateRing(ms) {
+    var ratio = Math.min(1, Math.max(0.12, 1 - (ms / 320)));
+    var len = (FULL_ARC * ratio).toFixed(2);
+    elRing.setAttribute('stroke-dasharray', len + ' ' + CIRCUM);
+  }
+
+  function paintCaps(data) {
+    var ceil = 100;
+    for (var i = 0; i < data.length; i++) {
+      if (data[i] !== null && data[i] > ceil) ceil = data[i];
     }
-    for (var k = 0; k < ROUNDS; k++) {
-      var v = list[k];
-      if (v === undefined) {
-        barFills[k].style.height = '10%';
-        barFills[k].style.background = '#cbd5e1';
-        barFills[k].title = '待采样';
-      } else if (v === null) {
-        barFills[k].style.height = '100%';
-        barFills[k].style.background = '#ef4444';
-        barFills[k].title = '第 ' + (k + 1) + ' 轮：超时/失败';
+    for (var j = 0; j < TOTAL_STEPS; j++) {
+      var item = data[j];
+      if (item === undefined) {
+        capBars[j].style.height = '14%';
+        capBars[j].style.background = '#dbe4f0';
+        capBars[j].title = '等待采样';
+      } else if (item === null) {
+        capBars[j].style.height = '100%';
+        capBars[j].style.background = '#f43f5e';
+        capBars[j].title = '第 ' + (j + 1) + ' 轮：请求超时';
       } else {
-        var pct = Math.min(100, Math.max(14, Math.round((v / peak) * 100)));
-        barFills[k].style.height = pct + '%';
-        barFills[k].style.background = v < 90 ? '#14b8a6' : (v < 180 ? '#f59e0b' : '#ea580c');
-        barFills[k].title = '第 ' + (k + 1) + ' 轮：' + v.toFixed(1) + ' ms';
+        var h = Math.min(100, Math.max(18, Math.round((item / ceil) * 100)));
+        capBars[j].style.height = h + '%';
+        capBars[j].style.background = item < 85 ? '#0284c7' : (item < 170 ? '#f59e0b' : '#e11d48');
+        capBars[j].title = '第 ' + (j + 1) + ' 轮：' + item.toFixed(1) + ' ms';
       }
     }
   }
 
-  function setGrade(avg, jitter, lossPct) {
-    elGrade.className = 'fp-grade';
-    if (lossPct > 20 || avg >= 220) {
-      elGrade.classList.add('slow');
-      elGrade.textContent = '线路波动';
-    } else if (lossPct > 0 || avg >= 110 || jitter >= 35) {
-      elGrade.classList.add('mid');
-      elGrade.textContent = '链路良好';
+  function showQuality(avg, jitter, reachPct) {
+    elQuality.className = 'ls-ring-badge';
+    if (reachPct < 80 || avg >= 200) {
+      elQuality.classList.add('warn');
+      elQuality.textContent = '链路拥堵';
+    } else if (reachPct < 100 || avg >= 100 || jitter >= 30) {
+      elQuality.classList.add('normal');
+      elQuality.textContent = '网络流畅';
     } else {
-      elGrade.classList.add('good');
-      elGrade.textContent = '响应极佳';
+      elQuality.classList.add('fast');
+      elQuality.textContent = '极速畅通';
     }
   }
 
-  async function probeOnce(tag) {
+  async function pingSample(id) {
     var t0 = performance.now();
-    var res = await fetch('/api/ping?fp=' + Date.now() + '_' + tag, { cache: 'no-store' });
-    var elapsed = performance.now() - t0;
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return elapsed;
+    var r = await fetch('/api/ping?ls=' + Date.now() + '_' + id, { cache: 'no-store' });
+    var dt = performance.now() - t0;
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return dt;
   }
 
-  async function startMeasure() {
-    elRunBtn.disabled = true;
-    elRunBtn.textContent = '测速进行中...';
-    elState.textContent = '正在预热 TLS 连接并建立采样通道...';
-    elGrade.className = 'fp-grade';
-    elGrade.textContent = '采集中';
-    elMetaRound.textContent = '0 / ' + ROUNDS + ' 轮';
+  async function executeSpeedCheck() {
+    elStart.disabled = true;
+    elStart.textContent = '测速进行中...';
+    elQuality.className = 'ls-ring-badge';
+    elQuality.textContent = '正在测速';
+    setStage(1);
+    elTip.textContent = '正在与测速节点建立安全连接...';
 
-    var records = [];
-    renderBars(records);
+    var timeline = [];
+    paintCaps(timeline);
 
     try {
-      try { await probeOnce('warm'); } catch (_) {}
+      try { await pingSample('w'); } catch (_) {}
+      setStage(2);
 
-      var valid = [];
-      var failed = 0;
-
-      for (var step = 0; step < ROUNDS; step++) {
-        elState.textContent = '正在执行第 ' + (step + 1) + ' / ' + ROUNDS + ' 轮线路往返采样...';
+      var hits = [];
+      for (var k = 0; k < TOTAL_STEPS; k++) {
+        elTip.textContent = '正在采样第 ' + (k + 1) + ' / ' + TOTAL_STEPS + ' 轮往返延迟...';
         try {
-          var rtt = await probeOnce(String(step + 1));
-          valid.push(rtt);
-          records.push(rtt);
-          elMainVal.textContent = rtt.toFixed(1);
-          updateGauge(rtt);
+          var v = await pingSample(String(k + 1));
+          hits.push(v);
+          timeline.push(v);
         } catch (_) {
-          failed++;
-          records.push(null);
+          timeline.push(null);
         }
-        renderBars(records);
-        elMetaRound.textContent = (step + 1) + ' / ' + ROUNDS + ' 轮';
+        paintCaps(timeline);
 
-        if (valid.length > 0) {
-          var sum = 0, lo = valid[0], hi = valid[0];
-          for (var m = 0; m < valid.length; m++) {
-            sum += valid[m];
-            if (valid[m] < lo) lo = valid[m];
-            if (valid[m] > hi) hi = valid[m];
+        if (hits.length > 0) {
+          var sum = 0, mn = hits[0], mx = hits[0];
+          for (var a = 0; a < hits.length; a++) {
+            sum += hits[a];
+            if (hits[a] < mn) mn = hits[a];
+            if (hits[a] > mx) mx = hits[a];
           }
-          var avg = sum / valid.length;
-          var diffSum = 0;
-          for (var n = 1; n < valid.length; n++) diffSum += Math.abs(valid[n] - valid[n - 1]);
-          var jit = valid.length > 1 ? diffSum / (valid.length - 1) : 0;
+          var mean = sum / hits.length;
+          var jd = 0;
+          for (var b = 1; b < hits.length; b++) jd += Math.abs(hits[b] - hits[b - 1]);
+          var jit = hits.length > 1 ? jd / (hits.length - 1) : 0;
 
-          elMainVal.textContent = avg.toFixed(1);
-          elMin.textContent = lo.toFixed(1);
-          elMax.textContent = hi.toFixed(1);
-          elJitter.textContent = jit.toFixed(1);
-          updateGauge(avg);
+          elMain.textContent = mean.toFixed(1);
+          elMin.textContent = mn.toFixed(1);
+          elMax.textContent = mx.toFixed(1);
+          elJit.textContent = jit.toFixed(1);
+          updateRing(mean);
         }
-        elLoss.textContent = Math.round((failed / (step + 1)) * 100).toString();
-        if (step < ROUNDS - 1) await wait(55);
+        elReach.textContent = Math.round((hits.length / (k + 1)) * 100).toString();
+        if (k < TOTAL_STEPS - 1) await delay(55);
       }
 
-      var finalLoss = Math.round((failed / ROUNDS) * 100);
-      if (valid.length > 0) {
-        var totalAvg = valid.reduce(function (a, b) { return a + b; }, 0) / valid.length;
-        var jSum = 0;
-        for (var q = 1; q < valid.length; q++) jSum += Math.abs(valid[q] - valid[q - 1]);
-        var finalJit = valid.length > 1 ? jSum / (valid.length - 1) : 0;
-        setGrade(totalAvg, finalJit, finalLoss);
-        elState.textContent = '测速已完成 · 链路平均响应 ' + totalAvg.toFixed(1) + ' ms，抖动 ' + finalJit.toFixed(1) + ' ms';
+      setStage(3);
+      var finalReach = Math.round((hits.length / TOTAL_STEPS) * 100);
+      if (hits.length > 0) {
+        var fAvg = hits.reduce(function (x, y) { return x + y; }, 0) / hits.length;
+        var fJd = 0;
+        for (var c = 1; c < hits.length; c++) fJd += Math.abs(hits[c] - hits[c - 1]);
+        var fJit = hits.length > 1 ? fJd / (hits.length - 1) : 0;
+        showQuality(fAvg, fJit, finalReach);
+        elTip.textContent = '测速完成 · 平均延迟 ' + fAvg.toFixed(1) + ' ms，网络抖动 ' + fJit.toFixed(1) + ' ms';
+        elStep3.className = 'ls-step done';
       } else {
-        elGrade.className = 'fp-grade slow';
-        elGrade.textContent = '探针不可达';
-        elState.textContent = '未能收到探针响应，请检查本地网络连接后重试';
+        elQuality.className = 'ls-ring-badge warn';
+        elQuality.textContent = '节点无响应';
+        elTip.textContent = '采样未收到响应，请检查本地网络连接后重试';
       }
-      elMetaTime.textContent = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+      elTime.textContent = '上次测试：' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
     } catch (err) {
-      elState.textContent = '测速异常：' + (err && err.message ? err.message : '请求失败');
+      elTip.textContent = '测速异常：' + (err && err.message ? err.message : '网络请求中断');
     } finally {
-      elRunBtn.disabled = false;
-      elRunBtn.textContent = '重新测速';
+      elStart.disabled = false;
+      elStart.textContent = '重新测速';
     }
   }
 
-  elRunBtn.addEventListener('click', startMeasure);
+  elStart.addEventListener('click', executeSpeedCheck);
 })();
 </script>
 </body>
@@ -1999,7 +1947,7 @@ for domain in "${DOMAINS[@]}"; do
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control \"no-store, no-cache, must-revalidate\" always;
-        return 200 '{\"ok\":true,\"site\":\"68speetest.com\",\"probe\":\"bench\"}\\n';
+        return 200 '{\"ok\":true,\"site\":\"lovespeedtest.com\",\"node\":\"direct\"}\\n';
     }
 
     location / {
@@ -2021,7 +1969,7 @@ for domain in "${DOMAINS[@]}"; do
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control \"no-store, no-cache, must-revalidate\" always;
-        return 200 '{\"ok\":true,\"site\":\"68speetest.com\",\"probe\":\"edge\"}\\n';
+        return 200 '{\"ok\":true,\"site\":\"lovespeedtest.com\",\"node\":\"edge\"}\\n';
     }
 
     location / {
@@ -2036,7 +1984,7 @@ for domain in "${DOMAINS[@]}"; do
     PROBE_TAG="edge"
     EXTRA_TLS_LINES=""
     if [[ "$SCENE_MODE" == "2" ]]; then
-        PROBE_TAG="bench"
+        PROBE_TAG="direct"
         EXTRA_TLS_LINES="    ssl_ecdh_curve X25519:prime256v1:secp384r1;
     ssl_prefer_server_ciphers off;
 "
@@ -2065,7 +2013,7 @@ ${EXTRA_TLS_LINES}    ${SSL_CACHE_DIRECTIVE}
     location = /api/ping {
         default_type application/json;
         add_header Cache-Control "no-store, no-cache, must-revalidate" always;
-        return 200 '{"ok":true,"site":"68speetest.com","probe":"${PROBE_TAG}"}\n';
+        return 200 '{"ok":true,"site":"lovespeedtest.com","node":"${PROBE_TAG}"}\n';
     }
 
     location / {
