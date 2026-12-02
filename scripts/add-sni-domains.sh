@@ -1656,7 +1656,7 @@ HTML_EOF
     </main>
 
     <footer class="fp-foot">
-      © 68speetest.com · 68SpeeTest 轻量级 HTTP/TLS 响应测速接口（零大文件下载消耗）
+      © 68speetest.com · 68SpeeTest 轻量级 HTTP/TLS 响应测速接口
     </footer>
   </div>
 
