@@ -358,7 +358,7 @@ for domain in "${DOMAINS[@]}"; do
         --server letsencrypt \
         --dns dns_cf \
         --dnssleep 20 \
-        --keylength ec-256 \
+        --keylength ec-384 \
         -d "$domain"
     acme_rc=$?
     set -e

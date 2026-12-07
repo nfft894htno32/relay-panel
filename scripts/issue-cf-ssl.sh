@@ -17,7 +17,7 @@ set -Eeuo pipefail
 
 CF_API_TOKEN="${CF_API_TOKEN:-${CF_Token:-}}"
 CF_ZONE_ID="${CF_ZONE_ID:-}"
-KEY_TYPE="${KEY_TYPE:-ec-256}"
+KEY_TYPE="${KEY_TYPE:-ec-384}"
 DNS_SLEEP="${DNS_SLEEP:-20}"
 RELOAD_CMD="${RELOAD_CMD:-}"
 FORCE_ISSUE=0
@@ -50,7 +50,7 @@ print_help() {
   -d, --domain <域名>      指定域名（支持逗号/空格分隔，或多次传 -d；支持泛域名 *.example.com）
   -t, --token <Token>      Cloudflare API Token（需 Zone:Read + DNS:Edit 权限；也可通过 CF_API_TOKEN 传入）
       --zone-id <ZoneID>   可选，显式指定 Cloudflare Zone ID（单 Zone 最小权限 Token 可传此项）
-      --key-type <类型>    密钥算法：ec-256（默认） / ec-384 / rsa-2048
+      --key-type <类型>    密钥算法：ec-384（默认） / ec-256 / rsa-2048
       --dnssleep <秒数>    DNS TXT 生效等待秒数，默认 20；设为 0 则由 acme.sh 自动轮询公网 DNS
       --reload-cmd <命令>  证书安装/续期成功后的回调命令（如 "systemctl restart xray"），默认不重启任何服务
   -f, --force              即使已有有效证书仍强制重新签发
@@ -180,8 +180,8 @@ prompt_secret() {
 # 1. 基础参数校验与最小依赖检查（绝不安装 Nginx/Certbot/Python）
 # ==============================================================================
 case "$KEY_TYPE" in
-    ec-256|ec-384|rsa-2048) ;;
-    *) error "不支持的密钥类型：${KEY_TYPE}（可选：ec-256、ec-384、rsa-2048）" ;;
+    ec-384|ec-256|rsa-2048) ;;
+    *) error "不支持的密钥类型：${KEY_TYPE}（可选：ec-384、ec-256、rsa-2048）" ;;
 esac
 
 if ! [[ "$DNS_SLEEP" =~ ^[0-9]+$ ]]; then
@@ -501,6 +501,9 @@ if (( ${#TO_ISSUE_LIST[@]} > 0 )); then
 
     declare -a force_args=()
     if (( FORCE_ISSUE == 1 )); then
+        force_args=(--force)
+    elif [[ "$KEY_TYPE" == "ec-256" ]]; then
+        warn "新版 acme.sh 已不再推荐 ec-256（默认推荐 ec-384），已为显式指定的 --key-type ec-256 自动附加 --force"
         force_args=(--force)
     fi
 
