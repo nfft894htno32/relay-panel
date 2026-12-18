@@ -79,6 +79,11 @@ if grep -Eq 'sites-enabled' "$NGINX_MAIN_CONF"; then
     USE_SITES_ENABLED=1
 fi
 
+USE_CONFD=0
+if grep -Eq 'conf\.d' "$NGINX_MAIN_CONF"; then
+    USE_CONFD=1
+fi
+
 declare -a RAW_CONF_FILES=()
 shopt -s nullglob
 if (( USE_SITES_ENABLED == 1 )) && [[ -d "$ENABLED_DIR" ]]; then
@@ -87,14 +92,13 @@ if (( USE_SITES_ENABLED == 1 )) && [[ -d "$ENABLED_DIR" ]]; then
         [[ "$base" == "default" || "$base" == *.backup-* || "$base" == *.disabled-* ]] && continue
         [[ -f "$f" ]] && RAW_CONF_FILES+=("$f")
     done
-else
-    if [[ -d "$CONFD_DIR" ]]; then
-        for f in "${CONFD_DIR}"/*.conf; do
-            base=$(basename "$f")
-            [[ "$base" == "default.conf" || "$base" == *.backup-* || "$base" == *.disabled-* ]] && continue
-            [[ -f "$f" ]] && RAW_CONF_FILES+=("$f")
-        done
-    fi
+fi
+if (( USE_CONFD == 1 || USE_SITES_ENABLED == 0 )) && [[ -d "$CONFD_DIR" ]]; then
+    for f in "${CONFD_DIR}"/*.conf; do
+        base=$(basename "$f")
+        [[ "$base" == "default.conf" || "$base" == *.backup-* || "$base" == *.disabled-* ]] && continue
+        [[ -f "$f" ]] && RAW_CONF_FILES+=("$f")
+    done
 fi
 shopt -u nullglob
 
@@ -149,6 +153,8 @@ fi
 # 3. 逐站点解析现有证书/端口/域名并生成 JSON API 403 配置（支持原子回滚）
 # ==============================================================================
 TIMESTAMP=$(date '+%Y%m%d-%H%M%S')
+BACKUP_DIR="/var/backups/nginx-sni-403-${TIMESTAMP}"
+mkdir -p "$BACKUP_DIR"
 declare -A BACKUP_MAP=()
 declare -a TEMP_FILES=()
 declare -a CONVERTED_DOMAINS=()
@@ -157,6 +163,7 @@ declare -A DOMAIN_LISTEN_DESC=()
 declare -A DOMAIN_CERT_MAP=()
 CONVERTED_FILES=0
 SKIPPED_FILES=0
+BACKUP_SEQ=0
 
 cleanup_temps() {
     local f
@@ -377,8 +384,9 @@ for conf in "${TARGET_CONFS[@]}"; do
         fi
     fi
 
-    # 备份原配置并原子写入新配置
-    bak_path="${conf}.backup-${TIMESTAMP}"
+    # 备份原配置到独立备份目录（避免备份文件落入 sites-enabled 被 Nginx 误加载）并原子写入新配置
+    BACKUP_SEQ=$((BACKUP_SEQ + 1))
+    bak_path="${BACKUP_DIR}/${BACKUP_SEQ}_${base_name}.bak"
     cp -a "$conf" "$bak_path"
     BACKUP_MAP["$conf"]="$bak_path"
 
@@ -442,15 +450,18 @@ if systemctl is-active --quiet nginx 2>/dev/null; then
         rollback_all
         error "Nginx 平滑重载失败，已原子回滚所有站点配置"
     fi
+    # systemctl reload nginx 通过异步 SIGHUP 通知 master，短暂等待新 worker 完成切换
+    sleep 0.5
 else
     info "启动 Nginx 服务..."
     if ! systemctl start nginx; then
         rollback_all
         error "Nginx 启动失败，已原子回滚所有站点配置"
     fi
+    sleep 0.3
 fi
 
-# 逐个域名验证 TLS 握手 + HTTP 403 + JSON 正文 + Content-Type
+# 逐个域名验证 TLS 握手 + HTTP 403 + JSON 正文 + Content-Type（兼容 reload 异步切换窗口，自动重试）
 for domain in "${CONVERTED_DOMAINS[@]}"; do
     vport="${DOMAIN_VERIFY_PORT[$domain]}"
     if ! ss -lnt 2>/dev/null | awk -v p=":${vport}" '$4 ~ p"$" {found=1} END {exit !found}'; then
@@ -461,28 +472,42 @@ for domain in "${CONVERTED_DOMAINS[@]}"; do
     hdr_tmp=$(mktemp "/tmp/nginx-403-hdr.XXXXXX")
     TEMP_FILES+=("$hdr_tmp")
 
-    PAGE_RESP=$(curl -ksS --max-time 10 \
-        -D "$hdr_tmp" \
-        --resolve "${domain}:${vport}:127.0.0.1" \
-        -w $'\n%{http_code}' \
-        "https://${domain}:${vport}/" || true)
+    verified=0
+    PAGE_STATUS=""
+    PAGE_BODY=""
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        : > "$hdr_tmp"
+        PAGE_RESP=$(curl -ksS --max-time 5 \
+            -D "$hdr_tmp" \
+            --resolve "${domain}:${vport}:127.0.0.1" \
+            -w $'\n%{http_code}' \
+            "https://${domain}:${vport}/" || true)
 
-    PAGE_STATUS=$(printf '%s\n' "$PAGE_RESP" | tail -n 1)
-    PAGE_BODY=$(printf '%s\n' "$PAGE_RESP" | sed '$d')
+        PAGE_STATUS=$(printf '%s\n' "$PAGE_RESP" | tail -n 1)
+        PAGE_BODY=$(printf '%s\n' "$PAGE_RESP" | sed '$d')
 
-    if [[ "$PAGE_STATUS" != "403" ]]; then
+        if [[ "$PAGE_STATUS" == "403" && "$PAGE_BODY" == "$JSON_403_BODY" ]] && grep -qiE '^content-type:[[:space:]]*application/json' "$hdr_tmp"; then
+            verified=1
+            break
+        fi
+
+        # 若多次仍命中旧 worker，补发一次 nginx -s reload 再等待
+        if (( attempt == 5 )); then
+            nginx -s reload >/dev/null 2>&1 || true
+        fi
+        sleep 0.5
+    done
+
+    if (( verified == 0 )); then
+        resp_ct=$(grep -iE '^content-type:' "$hdr_tmp" 2>/dev/null | head -n 1 | tr -d '\r' || true)
         rollback_all
-        error "[${domain}] HTTPS 校验状态码为 ${PAGE_STATUS}（预期 403），已原子回滚原配置"
-    fi
-
-    if [[ "$PAGE_BODY" != "$JSON_403_BODY" ]]; then
-        rollback_all
-        error "[${domain}] HTTPS 403 响应正文与预期不符（实际: ${PAGE_BODY}），已原子回滚原配置"
-    fi
-
-    if ! grep -qiE '^content-type:[[:space:]]*application/json' "$hdr_tmp"; then
-        rollback_all
-        error "[${domain}] HTTPS 响应头缺少 Content-Type: application/json，已原子回滚原配置"
+        if [[ "$PAGE_STATUS" != "403" ]]; then
+            error "[${domain}] HTTPS 校验状态码为 ${PAGE_STATUS}（预期 403，${resp_ct:-无 Content-Type}），已原子回滚原配置"
+        elif [[ "$PAGE_BODY" != "$JSON_403_BODY" ]]; then
+            error "[${domain}] HTTPS 403 响应正文与预期不符（实际: ${PAGE_BODY}），已原子回滚原配置"
+        else
+            error "[${domain}] HTTPS 响应头缺少 Content-Type: application/json（实际: ${resp_ct:-空}），已原子回滚原配置"
+        fi
     fi
 
     info "[${domain}] HTTPS (:${vport}) TLS 证书握手 + HTTP 403 JSON 校验通过！"

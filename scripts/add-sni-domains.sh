@@ -2123,12 +2123,14 @@ if systemctl is-active --quiet nginx; then
         rollback_new_only
         error "Nginx 平滑重载失败，已撤回本次新增配置，原有服务不受影响"
     fi
+    sleep 0.5
 else
     info "检测到 Nginx 当前未运行，正在启动 Nginx..."
     if ! systemctl start nginx; then
         rollback_new_only
         error "Nginx 启动失败，已撤回本次新增配置"
     fi
+    sleep 0.3
 fi
 
 if ! ss -lnt 2>/dev/null | awk -v p=":${VERIFY_PORT}" '$4 ~ p"$" {found=1} END {exit !found}'; then
@@ -2136,31 +2138,55 @@ if ! ss -lnt 2>/dev/null | awk -v p=":${VERIFY_PORT}" '$4 ~ p"$" {found=1} END {
     error "Nginx 未在端口 ${VERIFY_PORT} 监听，已撤回本次新增配置"
 fi
 
-# 校验本次新增域名
+# 校验本次新增域名（兼容 reload 异步切换窗口，自动重试）
 for domain in "${DOMAINS[@]}"; do
     hdr_tmp=$(mktemp "/tmp/nginx-add-hdr.XXXXXX")
     TEMP_FILES+=("$hdr_tmp")
 
-    PAGE_RESP=$(curl -ksS --max-time 10 \
-        -D "$hdr_tmp" \
-        --resolve "${domain}:${VERIFY_PORT}:127.0.0.1" \
-        -w $'\n%{http_code}' \
-        "https://${domain}:${VERIFY_PORT}/" || true)
+    verified=0
+    PAGE_STATUS=""
+    PAGE_BODY=""
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        : > "$hdr_tmp"
+        PAGE_RESP=$(curl -ksS --max-time 5 \
+            -D "$hdr_tmp" \
+            --resolve "${domain}:${VERIFY_PORT}:127.0.0.1" \
+            -w $'\n%{http_code}' \
+            "https://${domain}:${VERIFY_PORT}/" || true)
 
-    PAGE_STATUS=$(printf '%s\n' "$PAGE_RESP" | tail -n 1)
-    PAGE_BODY=$(printf '%s\n' "$PAGE_RESP" | sed '$d')
+        PAGE_STATUS=$(printf '%s\n' "$PAGE_RESP" | tail -n 1)
+        PAGE_BODY=$(printf '%s\n' "$PAGE_RESP" | sed '$d')
 
-    if [[ "$RESPONSE_MODE" == "403_json" ]]; then
-        if [[ "$PAGE_STATUS" != "403" || "$PAGE_BODY" != "$JSON_403_BODY" ]] || ! grep -qiE '^content-type:[[:space:]]*application/json' "$hdr_tmp"; then
-            rollback_new_only
-            error "新增域名 [${domain}] HTTPS 403 JSON 校验失败（状态码 ${PAGE_STATUS}），已安全撤回本次变更"
+        if [[ "$RESPONSE_MODE" == "403_json" ]]; then
+            if [[ "$PAGE_STATUS" == "403" && "$PAGE_BODY" == "$JSON_403_BODY" ]] && grep -qiE '^content-type:[[:space:]]*application/json' "$hdr_tmp"; then
+                verified=1
+                break
+            fi
+        else
+            if [[ "$PAGE_STATUS" == "200" ]]; then
+                verified=1
+                break
+            fi
         fi
-        info "新增域名 [${domain}] HTTPS TLS 握手 + 403 JSON API 校验通过！"
-    else
-        if [[ "$PAGE_STATUS" != "200" ]]; then
-            rollback_new_only
+
+        if (( attempt == 5 )); then
+            nginx -s reload >/dev/null 2>&1 || true
+        fi
+        sleep 0.5
+    done
+
+    if (( verified == 0 )); then
+        rollback_new_only
+        if [[ "$RESPONSE_MODE" == "403_json" ]]; then
+            error "新增域名 [${domain}] HTTPS 403 JSON 校验失败（状态码 ${PAGE_STATUS}），已安全撤回本次变更"
+        else
             error "新增域名 [${domain}] HTTPS 校验状态码为 ${PAGE_STATUS}（预期 200），已安全撤回本次变更"
         fi
+    fi
+
+    if [[ "$RESPONSE_MODE" == "403_json" ]]; then
+        info "新增域名 [${domain}] HTTPS TLS 握手 + 403 JSON API 校验通过！"
+    else
         info "新增域名 [${domain}] HTTPS 200 校验通过！"
     fi
 done
