@@ -3,8 +3,8 @@
 set -Eeuo pipefail
 
 # ==============================================================================
-# 多域名 Cloudflare DNS + acme.sh SSL 证书 + Nginx 200 测速伪装站一键部署脚本
-# （100% 兼容原有 acme.sh 单域名脚本，支持自动接管/迁移旧域名并释放公网 443 端口）
+# 多域名 Cloudflare DNS + acme.sh SSL 证书 + Nginx SNI 伪装站一键部署脚本
+# （支持 JSON API 403 拒绝访问 / HTTP 200 测速伪装页双模式，兼容自动释放公网 443）
 # ==============================================================================
 
 # 可选固定配置（公开仓库保持为空即可；若为空，脚本会自动读取 /root/.acme.sh/account.conf 已存 Token 或交互提示输入）
@@ -12,6 +12,9 @@ CF_API_TOKEN="${CF_API_TOKEN:-}"
 
 # Cloudflare 是否开启小云朵代理（中转直连必须为 false）
 CF_PROXIED=false
+
+# 403 JSON API 模式默认响应正文（可通过环境变量自定义，不能包含单引号）
+JSON_403_BODY="${JSON_403_BODY:-{\"code\":403,\"error\":\"forbidden\",\"message\":\"Access denied\"}}"
 
 # ==============================================================================
 # 基础输出函数
@@ -67,9 +70,9 @@ nginx_supports_http2_directive() {
 ensure_dependencies
 
 echo
-echo -e "${CYAN}============================================================${NC}"
-echo -e "${CYAN}  多域名 acme.sh 证书 + 网络测速伪装站 (HTTP 200) 部署工具  ${NC}"
-echo -e "${CYAN}============================================================${NC}"
+echo -e "${CYAN}==============================================================${NC}"
+echo -e "${CYAN}  多域名 acme.sh 证书 + SNI 伪装站 (403 JSON / 200) 部署工具  ${NC}"
+echo -e "${CYAN}==============================================================${NC}"
 echo
 
 # ==============================================================================
@@ -114,7 +117,7 @@ INTERNAL_HTTPS_PORT="10443"
 if [[ "$LISTEN_MODE" == "1" ]]; then
     read -rp "请输入本地 HTTPS 回源监听端口 [默认 10443]: " INPUT_PORT
     INTERNAL_HTTPS_PORT="${INPUT_PORT:-10443}"
-    if ! [[ "$INTERNAL_HTTPS_PORT" =~ ^[0-9]+$ ]] || (( INTERNAL_HTTPS_PORT < 1 || INTERNAL_HTTPS_PORT > 65535 )); then
+    if ! [[ "$INTERNAL_HTTPS_PORT" =~ ^[1-9][0-9]*$ ]] || (( INTERNAL_HTTPS_PORT < 1 || INTERNAL_HTTPS_PORT > 65535 )); then
         error "端口号无效：$INTERNAL_HTTPS_PORT"
     fi
     VERIFY_PORT="$INTERNAL_HTTPS_PORT"
@@ -124,6 +127,23 @@ elif [[ "$LISTEN_MODE" == "2" ]]; then
     LISTEN_SUMMARY="0.0.0.0:443, [::]:443"
 else
     error "无效的监听模式选项：$LISTEN_MODE"
+fi
+
+echo
+echo "请选择外部直接访问域名的 HTTP 响应模式："
+echo "  1) JSON API 403 拒绝访问（有效 SNI 证书 + TLS 1.3/H2，外部直访一律返回 403 JSON）[推荐]"
+echo "  2) HTTP 200 轻量测速伪装页（爱测速 lovespeedtest.com，仅 <1KB 延迟探测）"
+read -rp "请输入选项 [1/2，默认 1]: " RESPONSE_MODE_CHOICE
+RESPONSE_MODE_CHOICE="${RESPONSE_MODE_CHOICE:-1}"
+
+case "$RESPONSE_MODE_CHOICE" in
+    1) RESPONSE_MODE="403_json" ;;
+    2) RESPONSE_MODE="200_page" ;;
+    *) error "无效的响应模式选项：$RESPONSE_MODE_CHOICE" ;;
+esac
+
+if [[ "$RESPONSE_MODE" == "403_json" && "$JSON_403_BODY" == *"'"* ]]; then
+    error "JSON_403_BODY 不能包含单引号 (')"
 fi
 
 echo
@@ -402,15 +422,14 @@ for domain in "${DOMAINS[@]}"; do
 done
 
 # ==============================================================================
-# 6. 生成 HTTP 200 零刷流风险测速伪装页 (/var/www/edge-speedtest)
-#    仅开放 <1KB 的真实 RTT 延迟 / 抖动 / 丢包探测，物理移除大体积测速块，彻底防刷流量
+# 6. 准备伪装页目录（200 模式生成零刷流风险测速页；403 JSON 模式无需网页文件）
 # ==============================================================================
 WEB_ROOT="/var/www/edge-speedtest"
+rm -f "${WEB_ROOT}/chunk.bin"
+
+if [[ "$RESPONSE_MODE" == "200_page" ]]; then
 mkdir -p "$WEB_ROOT"
 chmod 755 /var /var/www "$WEB_ROOT"
-
-# 确保移除旧版可能留下的测速载荷大文件
-rm -f "${WEB_ROOT}/chunk.bin"
 
 cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
 <!DOCTYPE html>
@@ -1069,6 +1088,7 @@ cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
 </html>
 HTML_EOF
 chmod 644 "${WEB_ROOT}/index.html"
+fi
 
 # ==============================================================================
 # 7. 备份原有配置、生成 Nginx 站点配置并支持原子回滚
@@ -1088,13 +1108,15 @@ trap cleanup_temps EXIT
 
 rollback_all() {
     warn "检测到异常，正在全量恢复原 Nginx 配置..."
-    for domain in "${!BACKUP_MAP[@]}"; do
-        local bak="${BACKUP_MAP[$domain]}"
-        local conf="${AVAILABLE_DIR}/${domain}"
-        [[ -L "$conf" ]] && conf=$(readlink -f "$conf")
-        cp -a "$bak" "$conf"
-        ln -sfn "$conf" "${ENABLED_DIR}/${domain}"
-    done
+    if (( ${#BACKUP_MAP[@]} > 0 )); then
+        for domain in "${!BACKUP_MAP[@]}"; do
+            local bak="${BACKUP_MAP[$domain]}"
+            local conf="${AVAILABLE_DIR}/${domain}"
+            [[ -L "$conf" ]] && conf=$(readlink -f "$conf")
+            cp -a "$bak" "$conf"
+            ln -sfn "$conf" "${ENABLED_DIR}/${domain}"
+        done
+    fi
     for domain in "${NEW_CONFS[@]:-}"; do
         [[ -z "$domain" ]] && continue
         rm -f "${ENABLED_DIR}/${domain}" "${AVAILABLE_DIR}/${domain}"
@@ -1119,6 +1141,11 @@ for enabled_file in "${ENABLED_DIR}"/*; do
     fi
 done
 shopt -u nullglob
+
+HAS_IPV6=0
+if [[ -s /proc/net/if_inet6 ]] && [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 0)" != "1" ]]; then
+    HAS_IPV6=1
+fi
 
 USE_MODERN_HTTP2=0
 if nginx_supports_http2_directive; then
@@ -1146,6 +1173,11 @@ for domain in "${DOMAINS[@]}"; do
     tmp_conf=$(mktemp "/tmp/nginx-${domain}.XXXXXX")
     TEMP_FILES+=("$tmp_conf")
 
+    IPV6_80_LINE=""
+    if (( HAS_IPV6 == 1 )); then
+        IPV6_80_LINE=$'\n    listen [::]:80;'
+    fi
+
     if [[ "$LISTEN_MODE" == "1" ]]; then
         if (( USE_MODERN_HTTP2 == 1 )); then
             HTTPS_LISTEN_BLOCK="    listen 127.0.0.1:${INTERNAL_HTTPS_PORT} ssl;
@@ -1155,19 +1187,66 @@ for domain in "${DOMAINS[@]}"; do
         fi
     else
         if (( USE_MODERN_HTTP2 == 1 )); then
-            HTTPS_LISTEN_BLOCK="    listen 443 ssl;
+            if (( HAS_IPV6 == 1 )); then
+                HTTPS_LISTEN_BLOCK="    listen 443 ssl;
     listen [::]:443 ssl;
     http2 on;"
+            else
+                HTTPS_LISTEN_BLOCK="    listen 443 ssl;
+    http2 on;"
+            fi
         else
-            HTTPS_LISTEN_BLOCK="    listen 443 ssl http2;
+            if (( HAS_IPV6 == 1 )); then
+                HTTPS_LISTEN_BLOCK="    listen 443 ssl http2;
     listen [::]:443 ssl http2;"
+            else
+                HTTPS_LISTEN_BLOCK="    listen 443 ssl http2;"
+            fi
         fi
     fi
 
-    cat > "$tmp_conf" <<EOF
+    if [[ "$RESPONSE_MODE" == "403_json" ]]; then
+        cat > "$tmp_conf" <<EOF
 server {
-    listen 80;
-    listen [::]:80;
+    listen 80;${IPV6_80_LINE}
+
+    server_name ${domain};
+
+    server_tokens off;
+    default_type application/json;
+    charset utf-8;
+    add_header Cache-Control "no-store" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
+    return 403 '${JSON_403_BODY}';
+}
+
+server {
+${HTTPS_LISTEN_BLOCK}
+
+    server_name ${domain};
+
+    ssl_certificate ${DOMAIN_CERT[$domain]};
+    ssl_certificate_key ${DOMAIN_KEY[$domain]};
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers off;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+
+    server_tokens off;
+    default_type application/json;
+    charset utf-8;
+    add_header Cache-Control "no-store" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
+    return 403 '${JSON_403_BODY}';
+}
+EOF
+    else
+        cat > "$tmp_conf" <<EOF
+server {
+    listen 80;${IPV6_80_LINE}
 
     server_name ${domain};
 
@@ -1216,6 +1295,7 @@ ${HTTPS_LISTEN_BLOCK}
     }
 }
 EOF
+    fi
 
     if [[ -f "$conf_path" ]]; then
         chmod --reference="$conf_path" "$tmp_conf" 2>/dev/null || chmod 644 "$tmp_conf"
@@ -1230,7 +1310,7 @@ done
 rm -f /etc/nginx/sites-enabled/default
 
 # ==============================================================================
-# 8. 检测 Nginx 配置、重启服务并逐个域名校验 HTTPS 200
+# 8. 检测 Nginx 配置、重启服务并逐个域名校验 HTTPS 响应
 # ==============================================================================
 info "检测 Nginx 配置..."
 if ! nginx -t; then
@@ -1244,13 +1324,17 @@ if ! systemctl restart nginx; then
     error "Nginx 重启失败（请用 ss -lntp | grep 443 检查是否有其他配置仍占用冲突端口），已恢复原配置"
 fi
 
-if ! ss -lnt | grep -qE ":${VERIFY_PORT}[[:space:]]"; then
+if ! ss -lnt 2>/dev/null | awk -v p=":${VERIFY_PORT}" '$4 ~ p"$" {found=1} END {exit !found}'; then
     rollback_all
     error "Nginx 未监听 ${VERIFY_PORT} 端口，已恢复原配置"
 fi
 
 for domain in "${DOMAINS[@]}"; do
-    PAGE_RESP=$(curl -ksS \
+    hdr_tmp=$(mktemp "/tmp/nginx-verify-hdr.XXXXXX")
+    TEMP_FILES+=("$hdr_tmp")
+
+    PAGE_RESP=$(curl -ksS --max-time 10 \
+        -D "$hdr_tmp" \
         --resolve "${domain}:${VERIFY_PORT}:127.0.0.1" \
         -w $'\n%{http_code}' \
         "https://${domain}:${VERIFY_PORT}/" || true)
@@ -1258,17 +1342,29 @@ for domain in "${DOMAINS[@]}"; do
     PAGE_STATUS=$(printf '%s\n' "$PAGE_RESP" | tail -n 1)
     PAGE_BODY=$(printf '%s\n' "$PAGE_RESP" | sed '$d')
 
-    if [[ "$PAGE_STATUS" != "200" ]]; then
-        rollback_all
-        error "[${domain}] 本机 HTTPS 首页验证状态码为 ${PAGE_STATUS}（预期 200），已恢复原配置"
-    fi
+    if [[ "$RESPONSE_MODE" == "403_json" ]]; then
+        if [[ "$PAGE_STATUS" != "403" ]]; then
+            rollback_all
+            error "[${domain}] 本机 HTTPS 校验状态码为 ${PAGE_STATUS}（预期 403），已恢复原配置"
+        fi
+        if [[ "$PAGE_BODY" != "$JSON_403_BODY" ]] || ! grep -qiE '^content-type:[[:space:]]*application/json' "$hdr_tmp"; then
+            rollback_all
+            error "[${domain}] 本机 HTTPS 403 JSON 响应校验未通过，已恢复原配置"
+        fi
+        info "[${domain}] 本机 HTTPS TLS 证书握手 + 403 JSON API 校验通过！"
+    else
+        if [[ "$PAGE_STATUS" != "200" ]]; then
+            rollback_all
+            error "[${domain}] 本机 HTTPS 首页验证状态码为 ${PAGE_STATUS}（预期 200），已恢复原配置"
+        fi
 
-    if ! grep -q "lovespeedtest.com" <<< "$PAGE_BODY"; then
-        rollback_all
-        error "[${domain}] 本机 HTTPS 首页响应内容不符合测速页预期，已恢复原配置"
-    fi
+        if ! grep -q "lovespeedtest.com" <<< "$PAGE_BODY"; then
+            rollback_all
+            error "[${domain}] 本机 HTTPS 首页响应内容不符合测速页预期，已恢复原配置"
+        fi
 
-    info "[${domain}] 本机 HTTPS 200 测速伪装页校验通过！"
+        info "[${domain}] 本机 HTTPS 200 测速伪装页校验通过！"
+    fi
 done
 
 echo
@@ -1281,7 +1377,11 @@ for domain in "${DOMAINS[@]}"; do
 done
 echo
 echo " HTTPS 监听地址： ${LISTEN_SUMMARY}"
-echo " HTTP 状态码：    200 OK（爱测速 lovespeedtest.com）"
+if [[ "$RESPONSE_MODE" == "403_json" ]]; then
+    echo " 外部直访响应：   HTTP 403 Forbidden (JSON API 风格：${JSON_403_BODY})"
+else
+    echo " HTTP 状态码：    200 OK（爱测速 lovespeedtest.com）"
+fi
 echo " SSL 续期引擎：   acme.sh (/root/.acme.sh，续期自动 reload nginx)"
 if [[ "$LISTEN_MODE" == "1" ]]; then
     echo " 公网 443 状态：  已腾出给 relay-node 多 SNI 分流"

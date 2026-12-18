@@ -20,6 +20,7 @@ set -Eeuo pipefail
 
 CF_API_TOKEN="${CF_API_TOKEN:-}"
 CF_PROXIED=false
+JSON_403_BODY="${JSON_403_BODY:-{\"code\":403,\"error\":\"forbidden\",\"message\":\"Access denied\"}}"
 
 GREEN="\033[32m"
 YELLOW="\033[33m"
@@ -112,6 +113,7 @@ declare -a EXISTING_DOMAINS=()
 DETECTED_INTERNAL_PORT=""
 DETECTED_PUBLIC_443=0
 DETECTED_SELFSTEAL_STYLE=0
+DETECTED_JSON_403=0
 
 for cfg in "${EXISTING_CONFIG_FILES[@]:-}"; do
     [[ -z "$cfg" || ! -f "$cfg" ]] && continue
@@ -147,6 +149,11 @@ for cfg in "${EXISTING_CONFIG_FILES[@]:-}"; do
     # 检测是否为单机 Reality 自偷风格（含 80->HTTPS 301 或 X25519 配置）
     if awk '{sub(/#.*/, "")} /return[[:space:]]+301[[:space:]]+https:\/\/\$host/ || /ssl_ecdh_curve[[:space:]]+X25519/ {found=1} END {exit !found}' "$cfg"; then
         DETECTED_SELFSTEAL_STYLE=1
+    fi
+
+    # 检测现有站点是否采用 JSON API 403 模式
+    if awk '{sub(/#.*/, "")} /return[[:space:]]+403[[:space:]]/ {has403=1} /default_type[[:space:]]+application\/json/ {hasjson=1} END {exit !(has403 && hasjson)}' "$cfg"; then
+        DETECTED_JSON_403=1
     fi
 done
 
@@ -220,6 +227,27 @@ else
     if [[ -n "$PORT443_NON_NGINX" ]]; then
         error "检测到公网 443 当前正由其他后端服务监听：\n${PORT443_NON_NGINX}\n请勿选择模式 3（否则会抢占 443 端口），请重新运行并选择 1 或 2！"
     fi
+fi
+
+DEFAULT_RESP_CHOICE="2"
+if (( DETECTED_JSON_403 == 1 )); then
+    DEFAULT_RESP_CHOICE="1"
+fi
+
+echo
+echo "请选择本次新域名的外部直接访问响应模式："
+echo "  1) JSON API 403 拒绝访问（有效 SNI 证书 + TLS 1.3/H2，外部直访一律返回 403 JSON）"
+echo "  2) HTTP 200 轻量测速伪装页（爱测速 lovespeedtest.com）"
+read -rp "请输入选项 [1/2，直接回车默认 ${DEFAULT_RESP_CHOICE}]: " RESP_CHOICE
+RESP_CHOICE="${RESP_CHOICE:-$DEFAULT_RESP_CHOICE}"
+case "$RESP_CHOICE" in
+    1) RESPONSE_MODE="403_json" ;;
+    2) RESPONSE_MODE="200_page" ;;
+    *) error "无效的响应模式选项：${RESP_CHOICE}" ;;
+esac
+
+if [[ "$RESPONSE_MODE" == "403_json" && "$JSON_403_BODY" == *"'"* ]]; then
+    error "JSON_403_BODY 不能包含单引号 (')"
 fi
 
 # ==============================================================================
@@ -556,10 +584,12 @@ done
 # 7. 确保伪装网页目录就绪（若 index.html 已存在则保持原样不覆盖）
 # ==============================================================================
 WEB_ROOT="/var/www/edge-speedtest"
+if [[ "$RESPONSE_MODE" == "200_page" ]]; then
 mkdir -p "$WEB_ROOT"
 chmod 755 /var /var/www "$WEB_ROOT"
+fi
 
-if [[ ! -s "${WEB_ROOT}/index.html" ]]; then
+if [[ "$RESPONSE_MODE" == "200_page" && ! -s "${WEB_ROOT}/index.html" ]]; then
     info "检测到 ${WEB_ROOT}/index.html 尚未创建，正在补齐默认测速伪装页..."
     if [[ "$SCENE_MODE" == "2" ]]; then
         cat > "${WEB_ROOT}/index.html" <<'HTML_EOF'
@@ -1932,14 +1962,30 @@ for domain in "${DOMAINS[@]}"; do
         fi
     fi
 
-    # 组装 HTTP 80 监听段（场景 2 单机 Reality 自偷采用 301 HTTPS；场景 1/3 保持与 setup-sni-sites.sh 一致）
+    # 组装 HTTP 80 监听段
     HTTP80_BLOCK=""
     if (( ENABLE_PORT_80 == 1 )); then
         IPV6_80_LINE=""
         if (( HAS_IPV6 == 1 )); then
             IPV6_80_LINE=$'\n    listen [::]:80;'
         fi
-        if [[ "$SCENE_MODE" == "2" ]]; then
+        if [[ "$RESPONSE_MODE" == "403_json" ]]; then
+            HTTP80_BLOCK="server {
+    listen 80;${IPV6_80_LINE}
+
+    server_name ${domain};
+
+    server_tokens off;
+    default_type application/json;
+    charset utf-8;
+    add_header Cache-Control \"no-store\" always;
+    add_header X-Content-Type-Options \"nosniff\" always;
+
+    return 403 '${JSON_403_BODY}';
+}
+
+"
+        elif [[ "$SCENE_MODE" == "2" ]]; then
             HTTP80_BLOCK="server {
     listen 80;${IPV6_80_LINE}
     server_name ${domain};
@@ -1988,9 +2034,36 @@ for domain in "${DOMAINS[@]}"; do
         EXTRA_TLS_LINES="    ssl_ecdh_curve X25519:prime256v1:secp384r1;
     ssl_prefer_server_ciphers off;
 "
+    elif [[ "$RESPONSE_MODE" == "403_json" ]]; then
+        EXTRA_TLS_LINES="    ssl_prefer_server_ciphers off;
+"
     fi
 
-    cat > "$tmp_conf" <<EOF
+    if [[ "$RESPONSE_MODE" == "403_json" ]]; then
+        cat > "$tmp_conf" <<EOF
+${HTTP80_BLOCK}server {
+${HTTPS_LISTEN_BLOCK}
+
+    server_name ${domain};
+
+    ssl_certificate ${DOMAIN_CERT[$domain]};
+    ssl_certificate_key ${DOMAIN_KEY[$domain]};
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+${EXTRA_TLS_LINES}    ${SSL_CACHE_DIRECTIVE}
+    ssl_session_timeout 1d;
+
+    server_tokens off;
+    default_type application/json;
+    charset utf-8;
+    add_header Cache-Control "no-store" always;
+    add_header X-Content-Type-Options "nosniff" always;
+
+    return 403 '${JSON_403_BODY}';
+}
+EOF
+    else
+        cat > "$tmp_conf" <<EOF
 ${HTTP80_BLOCK}server {
 ${HTTPS_LISTEN_BLOCK}
 
@@ -2021,6 +2094,7 @@ ${EXTRA_TLS_LINES}    ${SSL_CACHE_DIRECTIVE}
     }
 }
 EOF
+    fi
 
     chmod 644 "$tmp_conf"
     mv -f "$tmp_conf" "$conf_path"
@@ -2057,23 +2131,38 @@ else
     fi
 fi
 
-if ! ss -lnt | grep -qE ":${VERIFY_PORT}[[:space:]]"; then
+if ! ss -lnt 2>/dev/null | awk -v p=":${VERIFY_PORT}" '$4 ~ p"$" {found=1} END {exit !found}'; then
     rollback_new_only
     error "Nginx 未在端口 ${VERIFY_PORT} 监听，已撤回本次新增配置"
 fi
 
 # 校验本次新增域名
 for domain in "${DOMAINS[@]}"; do
-    PAGE_STATUS=$(curl -ksS -o /dev/null \
+    hdr_tmp=$(mktemp "/tmp/nginx-add-hdr.XXXXXX")
+    TEMP_FILES+=("$hdr_tmp")
+
+    PAGE_RESP=$(curl -ksS --max-time 10 \
+        -D "$hdr_tmp" \
         --resolve "${domain}:${VERIFY_PORT}:127.0.0.1" \
-        -w '%{http_code}' \
+        -w $'\n%{http_code}' \
         "https://${domain}:${VERIFY_PORT}/" || true)
 
-    if [[ "$PAGE_STATUS" != "200" ]]; then
-        rollback_new_only
-        error "新增域名 [${domain}] HTTPS 校验状态码为 ${PAGE_STATUS}（预期 200），已安全撤回本次变更"
+    PAGE_STATUS=$(printf '%s\n' "$PAGE_RESP" | tail -n 1)
+    PAGE_BODY=$(printf '%s\n' "$PAGE_RESP" | sed '$d')
+
+    if [[ "$RESPONSE_MODE" == "403_json" ]]; then
+        if [[ "$PAGE_STATUS" != "403" || "$PAGE_BODY" != "$JSON_403_BODY" ]] || ! grep -qiE '^content-type:[[:space:]]*application/json' "$hdr_tmp"; then
+            rollback_new_only
+            error "新增域名 [${domain}] HTTPS 403 JSON 校验失败（状态码 ${PAGE_STATUS}），已安全撤回本次变更"
+        fi
+        info "新增域名 [${domain}] HTTPS TLS 握手 + 403 JSON API 校验通过！"
+    else
+        if [[ "$PAGE_STATUS" != "200" ]]; then
+            rollback_new_only
+            error "新增域名 [${domain}] HTTPS 校验状态码为 ${PAGE_STATUS}（预期 200），已安全撤回本次变更"
+        fi
+        info "新增域名 [${domain}] HTTPS 200 校验通过！"
     fi
-    info "新增域名 [${domain}] HTTPS 200 校验通过！"
 done
 
 # 只读巡检原有域名，向管理员确认旧站点 100% 正常在线
