@@ -205,6 +205,13 @@ Privacy / safety notes:
   remove that line — it is no longer read. The panel always uses its built-in
   primary + fallback pair.
 
+    #### Database & maintenance
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SQLITE_SYNCHRONOUS` | `normal` | SQLite WAL durability level (`normal` or `full`). `normal` avoids per-transaction `fsync` stalls under multi-node heartbeats while keeping WAL crash safety; set to `full` if strict power-loss commit durability is required. |
+| `NODE_STATUS_RETENTION_DAYS` | `30` | Automatically clean up offline node status/label/quota records whose `last_seen` is older than this many days (`1`–`3650`). Set to `0` to disable automatic offline node cleanup. |
+
 ### 3. Start
 
 The recommended way is `deploy.sh`, which by default uses

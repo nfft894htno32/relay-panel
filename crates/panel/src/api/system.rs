@@ -12,16 +12,28 @@ use tokio::sync::RwLock;
 
 const REPO: &str = "nfft894htno32/relay-panel";
 const CACHE_TTL: Duration = Duration::from_secs(1800); // 30 minutes
+/// v1.3.5: short negative cache TTL on network/API failure to avoid hammering 30-40s timeouts
+/// from `node_watch`, Dashboard polls, and upgrade clicks when GitHub + mirrors are unreachable.
+const FAILURE_CACHE_TTL: Duration = Duration::from_secs(300); // 5 minutes
 
 /// Cached GitHub Release info. Shared across all requests via AppState.
 #[derive(Clone)]
 pub struct ReleaseCache {
     inner: Arc<RwLock<Option<CachedRelease>>>,
+    /// v1.3.5: single-flight async mutex preventing concurrent cache misses from launching
+    /// duplicate multi-route outbound HTTP requests during slow/timing-out windows.
+    fetch_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 struct CachedRelease {
     fetched_at: Instant,
-    data: CachedReleases,
+    outcome: CachedOutcome,
+}
+
+#[derive(Clone)]
+enum CachedOutcome {
+    Success(CachedReleases),
+    Failure(String),
 }
 
 /// v1.2: panel and node now release on independent tracks (`v*` vs `node-v*`),
@@ -60,76 +72,142 @@ impl ReleaseCache {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(None)),
+            fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
-    async fn get(&self) -> Option<CachedReleases> {
+    async fn get_outcome_at(&self, now: Instant) -> Option<Result<CachedReleases, String>> {
         let guard = self.inner.read().await;
         if let Some(ref cached) = *guard {
-            if cached.fetched_at.elapsed() < CACHE_TTL {
-                return Some(cached.data.clone());
+            let ttl = match cached.outcome {
+                CachedOutcome::Success(_) => CACHE_TTL,
+                CachedOutcome::Failure(_) => FAILURE_CACHE_TTL,
+            };
+            if now.saturating_duration_since(cached.fetched_at) < ttl {
+                return Some(match &cached.outcome {
+                    CachedOutcome::Success(data) => Ok(data.clone()),
+                    CachedOutcome::Failure(err) => Err(err.clone()),
+                });
             }
         }
         None
     }
 
-    /// Force the next `get()` to miss the cache (so the next call will
-    /// re-fetch from GitHub). Used by `?refresh=1` on the version endpoint.
+    #[cfg(test)]
+    async fn get(&self) -> Option<CachedReleases> {
+        self.get_outcome_at(Instant::now())
+            .await
+            .and_then(Result::ok)
+    }
+
+    /// Force the next lookup to miss the cache (clearing both success and failure entries).
     async fn invalidate(&self) {
         let mut guard = self.inner.write().await;
         *guard = None;
     }
 
+    #[cfg(test)]
     async fn set(&self, data: CachedReleases) {
         let mut guard = self.inner.write().await;
         *guard = Some(CachedRelease {
             fetched_at: Instant::now(),
-            data,
+            outcome: CachedOutcome::Success(data),
         });
     }
 
-    /// v1.2: resolve the latest NODE release version (bare, e.g. "1.1.0") for
-    /// the directed node-upgrade command. Returns:
-    /// - `Ok(Some(version))` — a node release was found.
-    /// - `Ok(None)`           — the check succeeded but there is no node
-    ///   release yet (caller should treat as "no upgrade target available").
-    /// - `Err(message)`        — the version check failed (network/HTTP/parse).
+    #[cfg(test)]
+    async fn set_at(&self, fetched_at: Instant, outcome: Result<CachedReleases, String>) {
+        let mut guard = self.inner.write().await;
+        *guard = Some(CachedRelease {
+            fetched_at,
+            outcome: match outcome {
+                Ok(data) => CachedOutcome::Success(data),
+                Err(err) => CachedOutcome::Failure(err),
+            },
+        });
+    }
+
+    /// v1.3.5: Single-flight cache resolver shared by `get_version`, `resolve_latest_panel_version`,
+    /// and `resolve_latest_node_version`. Injectable with any async fetcher for deterministic tests.
     ///
-    /// The directed-upgrade handler MUST use this and MUST NEVER fall back to
-    /// the panel version: a panel-only release (e.g. v1.2.0 with no node
-    /// binary) would otherwise command nodes to download a non-existent asset.
-    /// v1.2.11: the latest PANEL release tag (e.g. "v1.2.11") for the one-click
-    /// panel update. Same contract as `resolve_latest_node_version`: `Ok(None)`
-    /// means the check worked and found no panel release, `Err` means the check
-    /// itself failed.
-    pub async fn resolve_latest_panel_version(&self) -> Result<Option<String>, String> {
-        let releases = match self.get().await {
-            Some(r) => r,
-            None => {
-                let fetched = fetch_github_releases().await?;
-                self.set(fetched.clone()).await;
-                fetched
+    /// - `force_refresh == false`: returns any fresh `Success` (30m) or `Failure` (5m) entry;
+    ///   on miss, serializes via `fetch_lock`, double-checks the cache, and stores the outcome.
+    /// - `force_refresh == true` (`?refresh=true`): acquires `fetch_lock`, clears any cached
+    ///   success or failure entry, fetches fresh, and caches the new outcome.
+    async fn resolve_with<F, Fut>(
+        &self,
+        force_refresh: bool,
+        fetcher: F,
+    ) -> Result<CachedReleases, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<CachedReleases, String>>,
+    {
+        if !force_refresh {
+            if let Some(cached) = self.get_outcome_at(Instant::now()).await {
+                return cached;
             }
+        }
+
+        let _flight = self.fetch_lock.lock().await;
+
+        if force_refresh {
+            self.invalidate().await;
+        } else if let Some(cached) = self.get_outcome_at(Instant::now()).await {
+            return cached;
+        }
+
+        let result = fetcher().await;
+        let outcome = match &result {
+            Ok(data) => CachedOutcome::Success(data.clone()),
+            Err(err) => CachedOutcome::Failure(err.clone()),
         };
+        let mut guard = self.inner.write().await;
+        *guard = Some(CachedRelease {
+            fetched_at: Instant::now(),
+            outcome,
+        });
+        result
+    }
+
+    async fn resolve_latest_panel_version_with<F, Fut>(
+        &self,
+        fetcher: F,
+    ) -> Result<Option<String>, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<CachedReleases, String>>,
+    {
+        let releases = self.resolve_with(false, fetcher).await?;
         Ok(releases.panel.as_ref().map(|r| r.tag_name.clone()))
     }
 
-    pub async fn resolve_latest_node_version(&self) -> Result<Option<String>, String> {
-        // Reuse the cache if fresh; otherwise fetch + repopulate. On fetch
-        // failure, do NOT cache (so the next request retries).
-        let releases = match self.get().await {
-            Some(r) => r,
-            None => {
-                let fetched = fetch_github_releases().await?;
-                self.set(fetched.clone()).await;
-                fetched
-            }
-        };
+    async fn resolve_latest_node_version_with<F, Fut>(
+        &self,
+        fetcher: F,
+    ) -> Result<Option<String>, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<CachedReleases, String>>,
+    {
+        let releases = self.resolve_with(false, fetcher).await?;
         Ok(releases
             .node
             .as_ref()
             .and_then(|r| r.tag_name.strip_prefix("node-v"))
             .map(|s| s.to_string()))
+    }
+
+    /// v1.2.11: the latest PANEL release tag (e.g. "v1.2.11") for the one-click panel update.
+    pub async fn resolve_latest_panel_version(&self) -> Result<Option<String>, String> {
+        self.resolve_latest_panel_version_with(fetch_github_releases)
+            .await
+    }
+
+    /// v1.2: resolve the latest NODE release version (bare, e.g. "1.1.0") for directed upgrade.
+    pub async fn resolve_latest_node_version(&self) -> Result<Option<String>, String> {
+        self.resolve_latest_node_version_with(fetch_github_releases)
+            .await
     }
 }
 
@@ -461,20 +539,28 @@ async fn http_get_text(client: &reqwest::Client, url: String) -> Result<String, 
 /// - `Err(msg)`             - every route failed (logged, surfaced to client).
 ///   NOTE: a single shared error covers BOTH tracks; the caller maps this to
 ///   `check_failed` AND `node_version_check_failed` both true.
+fn version_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            // v1.3.5: reuse one process-wide TLS/connection-pooled reqwest::Client;
+            // cache build failure explicitly as Err instead of falling back to a
+            // timeout-less, UA-less Client::new() that can wedge fetch_lock indefinitely.
+            reqwest::Client::builder()
+                .user_agent("RelayPanel-Version-Check")
+                .connect_timeout(CONNECT_TIMEOUT)
+                .timeout(REQUEST_TIMEOUT)
+                .build()
+                .map_err(|e| format!("build client: {e}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 async fn fetch_github_releases() -> Result<CachedReleases, String> {
-    let client = match reqwest::Client::builder()
-        .user_agent("RelayPanel-Version-Check")
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            tracing::warn!(error = %e, "version-check: failed to build HTTP client");
-            return Err(format!("build client: {}", e));
-        }
-    };
-    fetch_releases_with(|url| http_get_text(&client, url)).await
+    let client = version_http_client()?;
+    fetch_releases_with(|url| http_get_text(client, url)).await
 }
 
 /// Query parameters for `get_version`. `refresh=true` (or `1`) bypasses the
@@ -516,45 +602,24 @@ pub async fn health() -> Json<serde_json::Value> {
     }))
 }
 
-pub async fn get_version(
-    _admin: AdminOnly,
-    State(state): State<AppState>,
-    Query(q): Query<VersionQuery>,
-) -> Json<VersionInfo> {
-    let current_ver_str = app_version();
-    let current = parse_version(current_ver_str);
+impl ReleaseCache {
+    /// v1.3.5: Unified VersionInfo builder driven through `ReleaseCache::resolve_with`.
+    async fn get_version_info_with<F, Fut>(
+        &self,
+        public_panel_url: &str,
+        want_refresh: bool,
+        fetcher: F,
+    ) -> VersionInfo
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<CachedReleases, String>>,
+    {
+        let current_ver_str = app_version();
+        let current = parse_version(current_ver_str);
 
-    // Try cache first, unless `?refresh=true` (manual "check update" button).
-    let want_refresh = q.want_refresh();
-    let cached = if want_refresh {
-        // Invalidate the cache so the next get_version populates it fresh.
-        // (We could also just skip cache below; invalidating prevents
-        // concurrent requests from also serving stale data.)
-        state.release_cache.invalidate().await;
-        None
-    } else {
-        state.release_cache.get().await
-    };
-
-    // v1.2: a single fetch returns BOTH tracks (panel + node). A network/HTTP
-    // failure is shared (one HTTP call), so it sets BOTH check_failed flags;
-    // an empty track (e.g. no node release yet) sets only its own flag false
-    // with an empty version string (NOT a failure — the check succeeded, there
-    // just was nothing to find).
-    let (releases, check_failed, error_message): (CachedReleases, bool, String) =
-        if let Some(r) = cached {
-            // Cached data — assume the cached fetch succeeded.
-            (r, false, String::new())
-        } else {
-            match fetch_github_releases().await {
-                Ok(got) => {
-                    // Cache the successful result (even if a track is None — that
-                    // means "succeeded but no eligible release on that track").
-                    // Only Err (network failure) is NOT cached, so the next
-                    // request retries.
-                    state.release_cache.set(got.clone()).await;
-                    (got, false, String::new())
-                }
+        let (releases, check_failed, error_message) =
+            match self.resolve_with(want_refresh, fetcher).await {
+                Ok(got) => (got, false, String::new()),
                 Err(msg) => {
                     tracing::warn!("version-check: surfacing failure to client: {}", msg);
                     (
@@ -566,81 +631,81 @@ pub async fn get_version(
                         msg,
                     )
                 }
-            }
-        };
-
-    // ── Panel track ──
-    let panel_release = releases.panel;
-    // v1.2: the node check shares the same fetch, so a network failure marks
-    // BOTH tracks failed. A successful fetch with no node release is NOT a
-    // failure (node_version_check_failed stays false, latest_node_version is
-    // just empty).
-    let node_version_check_failed = check_failed;
-
-    // The bare node version (e.g. "1.1.0") the frontend compares node_version
-    // against. Empty when there's no node release or the fetch failed.
-    let latest_node_version = releases
-        .node
-        .as_ref()
-        .and_then(|r| r.tag_name.strip_prefix("node-v"))
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-
-    match panel_release {
-        Some(release) => {
-            let latest_ver = parse_version(&release.tag_name);
-
-            let (has_update, is_outdated) = match (&current, &latest_ver) {
-                (Some(c), Some(l)) => {
-                    let update = l > c;
-                    // "Outdated" = behind by 2+ minor versions, or any major gap.
-                    let outdated = l.major > c.major || l.minor.saturating_sub(c.minor) >= 2;
-                    (update, outdated)
-                }
-                _ => (false, false),
             };
 
-            // Truncate release notes to first 10 lines for the API response.
-            // body is Option<String> (GitHub may return null); treat None as
-            // empty notes.
-            let body = release.body.clone().unwrap_or_default();
-            let notes = body.lines().take(10).collect::<Vec<_>>().join("\n");
+        let panel_release = releases.panel;
+        let node_version_check_failed = check_failed;
+        let latest_node_version = releases
+            .node
+            .as_ref()
+            .and_then(|r| r.tag_name.strip_prefix("node-v"))
+            .map(|s| s.to_string())
+            .unwrap_or_default();
 
-            Json(VersionInfo {
+        match panel_release {
+            Some(release) => {
+                let latest_ver = parse_version(&release.tag_name);
+                let (has_update, is_outdated) = match (&current, &latest_ver) {
+                    (Some(c), Some(l)) => {
+                        let update = l > c;
+                        let outdated = l.major > c.major || l.minor.saturating_sub(c.minor) >= 2;
+                        (update, outdated)
+                    }
+                    _ => (false, false),
+                };
+                let body = release.body.clone().unwrap_or_default();
+                let notes = body.lines().take(10).collect::<Vec<_>>().join("\n");
+
+                VersionInfo {
+                    current_version: current_ver_str.to_string(),
+                    latest_version: release.tag_name.clone(),
+                    has_update,
+                    is_outdated,
+                    release_url: release.html_url.clone().unwrap_or_default(),
+                    release_notes: notes,
+                    published_at: release.published_at.clone().unwrap_or_default(),
+                    public_panel_url: public_panel_url.to_string(),
+                    check_failed,
+                    error_message,
+                    config_protocol_version: relay_shared::protocol::CONFIG_PROTOCOL_VERSION,
+                    latest_node_version,
+                    node_version_check_failed,
+                }
+            }
+            None => VersionInfo {
                 current_version: current_ver_str.to_string(),
-                latest_version: release.tag_name.clone(),
-                has_update,
-                is_outdated,
-                release_url: release.html_url.clone().unwrap_or_default(),
-                release_notes: notes,
-                published_at: release.published_at.clone().unwrap_or_default(),
-                public_panel_url: state.config.public_panel_url.clone(),
+                latest_version: current_ver_str.to_string(),
+                has_update: false,
+                is_outdated: false,
+                release_url: String::new(),
+                release_notes: String::new(),
+                published_at: String::new(),
+                public_panel_url: public_panel_url.to_string(),
                 check_failed,
                 error_message,
                 config_protocol_version: relay_shared::protocol::CONFIG_PROTOCOL_VERSION,
                 latest_node_version,
                 node_version_check_failed,
-            })
+            },
         }
-        // No eligible PANEL release (either fetch succeeded and found nothing,
-        // or fetch failed and we synthesized empty tracks). check_failed /
-        // error_message are set above and surfaced here.
-        None => Json(VersionInfo {
-            current_version: current_ver_str.to_string(),
-            latest_version: current_ver_str.to_string(),
-            has_update: false,
-            is_outdated: false,
-            release_url: String::new(),
-            release_notes: String::new(),
-            published_at: String::new(),
-            public_panel_url: state.config.public_panel_url.clone(),
-            check_failed,
-            error_message,
-            config_protocol_version: relay_shared::protocol::CONFIG_PROTOCOL_VERSION,
-            latest_node_version,
-            node_version_check_failed,
-        }),
     }
+}
+
+pub async fn get_version(
+    _admin: AdminOnly,
+    State(state): State<AppState>,
+    Query(q): Query<VersionQuery>,
+) -> Json<VersionInfo> {
+    Json(
+        state
+            .release_cache
+            .get_version_info_with(
+                &state.config.public_panel_url,
+                q.want_refresh(),
+                fetch_github_releases,
+            )
+            .await,
+    )
 }
 
 #[cfg(test)]
@@ -1280,6 +1345,139 @@ mod tests {
         ])
         .await;
         assert!(res.is_err());
+    }
+
+    /// v1.3.5: failed release lookups are negatively cached for 5 minutes across all 3 consumers
+    /// (`get_version_info_with`, `resolve_latest_panel_version_with`, `resolve_latest_node_version_with`),
+    /// expire after `FAILURE_CACHE_TTL`, and are bypassed + cleared immediately by `?refresh=true`.
+    #[tokio::test]
+    async fn failure_is_cached_for_five_minutes_and_refresh_clears_it() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ReleaseCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+
+        // 1. Initial failure populates negative cache.
+        let c1 = calls.clone();
+        let info_fail = cache
+            .get_version_info_with("https://panel.example.com", false, move || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                Err("network: connect timed out".to_string())
+            })
+            .await;
+        assert!(info_fail.check_failed);
+        assert!(info_fail.node_version_check_failed);
+        assert_eq!(info_fail.error_message, "network: connect timed out");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // 2. Subsequent panel/node version resolves within 5m hit the negative cache (0 extra fetches).
+        let c2 = calls.clone();
+        let p_err = cache
+            .resolve_latest_panel_version_with(move || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(CachedReleases {
+                    panel: None,
+                    node: None,
+                })
+            })
+            .await;
+        assert_eq!(p_err, Err("network: connect timed out".to_string()));
+
+        let c3 = calls.clone();
+        let n_err = cache
+            .resolve_latest_node_version_with(move || async move {
+                c3.fetch_add(1, Ordering::SeqCst);
+                Ok(CachedReleases {
+                    panel: None,
+                    node: None,
+                })
+            })
+            .await;
+        assert_eq!(n_err, Err("network: connect timed out".to_string()));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "negative cache must prevent retry storm"
+        );
+
+        // 3. Aging past FAILURE_CACHE_TTL triggers a fresh fetch.
+        cache
+            .set_at(
+                Instant::now() - FAILURE_CACHE_TTL - Duration::from_secs(1),
+                Err("stale err".into()),
+            )
+            .await;
+        let c4 = calls.clone();
+        let expired_retry = cache
+            .resolve_latest_node_version_with(move || async move {
+                c4.fetch_add(1, Ordering::SeqCst);
+                Err("network: still down".into())
+            })
+            .await;
+        assert_eq!(expired_retry, Err("network: still down".to_string()));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 4. `?refresh=true` (`want_refresh = true`) bypasses and clears the fresh negative cache!
+        let c5 = calls.clone();
+        let refreshed = cache
+            .get_version_info_with("https://panel.example.com", true, move || async move {
+                c5.fetch_add(1, Ordering::SeqCst);
+                Ok(CachedReleases {
+                    panel: Some(synthetic_release("v9.9.9".into())),
+                    node: Some(synthetic_release("node-v8.8.8".into())),
+                })
+            })
+            .await;
+        assert!(!refreshed.check_failed);
+        assert_eq!(refreshed.latest_version, "v9.9.9");
+        assert_eq!(refreshed.latest_node_version, "8.8.8");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // Subsequent non-refresh calls now hit the newly cached success.
+        let c6 = calls.clone();
+        let node_ok = cache
+            .resolve_latest_node_version_with(move || async move {
+                c6.fetch_add(1, Ordering::SeqCst);
+                Err("should not run".into())
+            })
+            .await
+            .unwrap();
+        assert_eq!(node_ok.as_deref(), Some("8.8.8"));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    /// v1.3.5: concurrent callers arriving while a slow fetch is in flight share a single fetch.
+    #[tokio::test]
+    async fn release_cache_single_flight_deduplicates_concurrent_misses() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cache = ReleaseCache::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..10 {
+            let cache_cl = cache.clone();
+            let calls_cl = calls.clone();
+            handles.push(tokio::spawn(async move {
+                cache_cl
+                    .resolve_latest_node_version_with(move || async move {
+                        calls_cl.fetch_add(1, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        Ok(CachedReleases {
+                            panel: Some(synthetic_release("v1.3.5".into())),
+                            node: Some(synthetic_release("node-v1.3.2".into())),
+                        })
+                    })
+                    .await
+            }));
+        }
+        for h in handles {
+            assert_eq!(h.await.unwrap().unwrap().as_deref(), Some("1.3.2"));
+        }
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "10 concurrent cache misses must trigger exactly 1 upstream fetch"
+        );
     }
 
     /// Real network, run by hand: `cargo test -p relay-panel real_network -- --ignored --nocapture`.

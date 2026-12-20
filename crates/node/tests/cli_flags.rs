@@ -59,6 +59,16 @@ fn help_flag_prints_and_exits_zero() {
         stdout.contains("Usage:"),
         "expected help text, got: {stdout:?}"
     );
+    assert!(
+        stdout.contains("(default: info)"),
+        "expected RUST_LOG default: info in help text, got: {stdout:?}"
+    );
+    assert!(
+        stdout.contains("UDP_LISTENER_SOCKETS")
+            && stdout.contains("CONFIG_POLL_INTERVAL_WS_SECS")
+            && stdout.contains("~64 KiB/session"),
+        "expected new node-v1.3.2 env vars and memory hint in help text, got: {stdout:?}"
+    );
 }
 
 /// Early-exit must be FAST: it neither builds a runtime nor installs the TLS

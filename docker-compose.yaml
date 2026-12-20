@@ -54,6 +54,10 @@ services:
       # set GEOIP_ENABLED=false in .env. See docs/DEPLOYMENT.md (privacy note).
       - GEOIP_ENABLED=${GEOIP_ENABLED:-true}
       - GEOIP_CACHE_TTL=${GEOIP_CACHE_TTL:-604800}
+      # v1.3.5: SQLite WAL synchronous mode ("normal" default, or "full" for strict per-commit fsync)
+      # and automatic retention window in days for offline node records ("0" disables auto-cleanup).
+      - SQLITE_SYNCHRONOUS=${SQLITE_SYNCHRONOUS:-normal}
+      - NODE_STATUS_RETENTION_DAYS=${NODE_STATUS_RETENTION_DAYS:-30}
     volumes:
       - panel_data:/app/data
       # v1.2.11: request/status files for the one-click panel update. The

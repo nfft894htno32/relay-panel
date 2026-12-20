@@ -24,11 +24,12 @@
 // Limits: max 32 targets, connect deadline 3s each, at most 8 concurrent probes.
 
 use crate::config::NodeConfig;
+use crate::forwarder::outbound::{tcp_connect, OutboundError};
 use crate::forwarder::{ForwarderManager, ListenerInfo};
 use relay_shared::protocol::{DiagnoseResult, DiagnoseTargetResult, TargetProbeOutcome};
+use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -70,7 +71,10 @@ async fn diagnose(
     // self.listeners is a HashMap; the TCP selector is deterministic. The
     // panel rejects pure-UDP rules before dispatch, so rule_id here is tcp or
     // tcp_udp — both have a TCP listener.
-    let info: Option<ListenerInfo> = manager.lock().await.listener_info_for_rule_tcp(rule_id);
+    let (info, source_ipv4): (Option<ListenerInfo>, Option<Ipv4Addr>) = {
+        let mgr = manager.lock().await;
+        (mgr.listener_info_for_rule_tcp(rule_id), mgr.source_ipv4())
+    };
 
     let (listener_running, listen_port, protocol, transport, targets) = match &info {
         Some(i) => (
@@ -85,7 +89,7 @@ async fn diagnose(
 
     // Cap targets; probe in bounded-concurrency batches. TCP-only (v0.4.9).
     let targets_to_probe: Vec<String> = targets.into_iter().take(MAX_TARGETS).collect();
-    let results = probe_targets(&targets_to_probe).await;
+    let results = probe_targets(&targets_to_probe, source_ipv4).await;
 
     DiagnoseResult {
         msg_type: "diagnose_result".into(),
@@ -107,7 +111,10 @@ async fn diagnose(
 /// MAX_CONCURRENT_PROBES via a semaphore. Input is capped at MAX_TARGETS
 /// (defensive — callers should already cap, but this guarantees the contract
 /// regardless). v0.4.9: TCP-only; the old UDP route-only branch is gone.
-async fn probe_targets(targets: &[String]) -> Vec<DiagnoseTargetResult> {
+async fn probe_targets(
+    targets: &[String],
+    source_ipv4: Option<Ipv4Addr>,
+) -> Vec<DiagnoseTargetResult> {
     let targets_capped: Vec<&String> = targets.iter().take(MAX_TARGETS).collect();
     let sem = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PROBES));
     let mut handles = Vec::with_capacity(targets_capped.len());
@@ -116,7 +123,7 @@ async fn probe_targets(targets: &[String]) -> Vec<DiagnoseTargetResult> {
         let permit = sem.clone();
         handles.push(tokio::spawn(async move {
             let _p = permit.acquire_owned().await.unwrap();
-            let outcome = probe_tcp(&addr).await;
+            let outcome = probe_tcp(&addr, source_ipv4).await;
             DiagnoseTargetResult {
                 address: addr,
                 outcome,
@@ -135,12 +142,21 @@ async fn probe_targets(targets: &[String]) -> Vec<DiagnoseTargetResult> {
 
 /// TCP reachability: connect with a 3s deadline. Success → close immediately.
 /// Recorded time is the connect latency.
-async fn probe_tcp(addr: &str) -> TargetProbeOutcome {
+///
+/// node-v1.3.2: reuses `outbound::tcp_connect` so diagnosis honors
+/// `OUTBOUND_BIND_IPV4` / `OUTBOUND_INTERFACE` source binding, the shared DNS
+/// cache, and Happy Eyeballs dual-stack racing identically to real forwarding.
+async fn probe_tcp(addr: &str, source_ipv4: Option<Ipv4Addr>) -> TargetProbeOutcome {
     let start = std::time::Instant::now();
-    match tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await {
+    match tokio::time::timeout(PROBE_TIMEOUT, tcp_connect(addr, source_ipv4)).await {
         Ok(Ok(_stream)) => TargetProbeOutcome::Reachable {
             elapsed_ms: start.elapsed().as_millis() as u64,
         },
+        Ok(Err(OutboundError::Connect(ref io_err)))
+            if io_err.kind() == std::io::ErrorKind::TimedOut =>
+        {
+            TargetProbeOutcome::Timeout
+        }
         Ok(Err(e)) => TargetProbeOutcome::Failed {
             error: format!("connect: {e}"),
         },
@@ -190,7 +206,7 @@ mod tests {
     #[tokio::test]
     async fn probe_tcp_unreachable_returns_failed() {
         // 127.0.0.1:1 is almost never listening → connection refused.
-        let o = probe_tcp("127.0.0.1:1").await;
+        let o = probe_tcp("127.0.0.1:1", None).await;
         match o {
             TargetProbeOutcome::Failed { .. } | TargetProbeOutcome::Timeout => {}
             TargetProbeOutcome::Reachable { .. } => {
@@ -204,11 +220,24 @@ mod tests {
         // Bind a throwaway listener, probe its address, expect Reachable.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap().to_string();
-        let o = probe_tcp(&addr).await;
+        let o = probe_tcp(&addr, None).await;
         assert!(
             matches!(o, TargetProbeOutcome::Reachable { .. }),
             "local listener should be reachable: {:?}",
             o
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_tcp_honors_explicit_source_ipv4_binding() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepted_peer = tokio::spawn(async move { listener.accept().await.unwrap().1 });
+        let o = probe_tcp(&addr, Some(Ipv4Addr::LOCALHOST)).await;
+        assert!(matches!(o, TargetProbeOutcome::Reachable { .. }));
+        assert_eq!(
+            accepted_peer.await.unwrap().ip(),
+            std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)
         );
     }
 
@@ -219,7 +248,7 @@ mod tests {
         // only the cap and that it returns without hanging. v0.4.9: TCP-only,
         // no is_udp flag.
         let addrs: Vec<String> = (0..50).map(|i| format!("127.0.0.1:{}", 1000 + i)).collect();
-        let out = probe_targets(&addrs).await;
+        let out = probe_targets(&addrs, None).await;
         assert!(
             out.len() <= MAX_TARGETS,
             "must cap at MAX_TARGETS, got {}",

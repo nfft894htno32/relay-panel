@@ -246,8 +246,10 @@ mod tests {
     fn validate_sni_loop_bypass_ips_accepts_ip_and_cidr() {
         assert_eq!(validate_sni_loop_bypass_ips(" ").unwrap(), "");
         assert_eq!(
-            validate_sni_loop_bypass_ips("11.22.33.44/32, 198.51.100.0/24，2001:db8::1/128\n203.0.113.10")
-                .unwrap(),
+            validate_sni_loop_bypass_ips(
+                "11.22.33.44/32, 198.51.100.0/24，2001:db8::1/128\n203.0.113.10"
+            )
+            .unwrap(),
             "11.22.33.44/32,198.51.100.0/24,2001:db8::1/128,203.0.113.10"
         );
         assert!(validate_sni_loop_bypass_ips("11.22.33.44/33").is_err());

@@ -17,8 +17,9 @@
 //! targets would read, and practically no UDP service accepts one.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
 
-use relay_shared::protocol::ProxyProtocolVersion;
+use relay_shared::protocol::{ProxyProtocolConfig, ProxyProtocolVersion};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 /// The v2 signature every binary header starts with.
@@ -241,58 +242,127 @@ fn bad(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string())
 }
 
+/// node-v1.3.2 (N3): pre-parsed IP or CIDR network mask so per-connection PROXY
+/// protocol trust checks and SNI anti-loop bypass checks perform pure integer
+/// bitmask comparisons without string splitting or `IpAddr` parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParsedCidr {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl ParsedCidr {
+    pub fn parse(entry: &str) -> Option<Self> {
+        let entry = entry.trim();
+        let (net_str, prefix) = match entry.split_once('/') {
+            Some((net, p)) => (net, Some(p.parse::<u8>().ok()?)),
+            None => (entry, None),
+        };
+        match net_str.parse::<IpAddr>().ok()? {
+            IpAddr::V4(n) => {
+                let bits = prefix.unwrap_or(32);
+                if bits > 32 {
+                    return None;
+                }
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - bits)
+                };
+                Some(Self::V4 {
+                    net: u32::from(n) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(n) => {
+                let bits = prefix.unwrap_or(128);
+                if bits > 128 {
+                    return None;
+                }
+                let mask = if bits == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - bits)
+                };
+                Some(Self::V6 {
+                    net: u128::from(n) & mask,
+                    mask,
+                })
+            }
+        }
+    }
+
+    pub fn parse_list(entries: &[String]) -> Arc<[Self]> {
+        let parsed: Vec<Self> = entries.iter().filter_map(|s| Self::parse(s)).collect();
+        Arc::from(parsed)
+    }
+
+    #[inline]
+    pub fn matches(&self, peer: IpAddr) -> bool {
+        let peer = match peer {
+            IpAddr::V6(v6) => unmap(v6),
+            v4 => v4,
+        };
+        match (peer, *self) {
+            (IpAddr::V4(p), Self::V4 { net, mask }) => (u32::from(p) & mask) == net,
+            (IpAddr::V6(p), Self::V6 { net, mask }) => (u128::from(p) & mask) == net,
+            _ => false,
+        }
+    }
+}
+
+/// node-v1.3.2 (N3): pre-compiled listener-side `ProxyProtocolConfig` holding
+/// pre-parsed `trusted` CIDRs so accepted connections never re-parse CIDR strings.
+#[derive(Debug, Clone)]
+pub struct PreparedProxyProtocol {
+    pub send: ProxyProtocolVersion,
+    pub accept: bool,
+    /// `None` when `ProxyProtocolConfig::trusted` was empty (meaning trust any
+    /// peer); `Some(cidrs)` when non-empty (invalid entries are dropped, so a
+    /// list containing only invalid strings yields `Some([])` and trusts nobody).
+    trusted: Option<Arc<[ParsedCidr]>>,
+}
+
+impl PreparedProxyProtocol {
+    pub fn from_config(cfg: &ProxyProtocolConfig) -> Self {
+        let trusted = if cfg.trusted.is_empty() {
+            None
+        } else {
+            Some(ParsedCidr::parse_list(&cfg.trusted))
+        };
+        Self {
+            send: cfg.send,
+            accept: cfg.accept,
+            trusted,
+        }
+    }
+
+    #[inline]
+    pub fn peer_trusted(&self, peer: IpAddr) -> bool {
+        match &self.trusted {
+            None => true,
+            Some(cidrs) => cidrs.iter().any(|c| c.matches(peer)),
+        }
+    }
+}
+
+impl Default for PreparedProxyProtocol {
+    fn default() -> Self {
+        Self::from_config(&ProxyProtocolConfig::default())
+    }
+}
+
 /// Whether `peer` may send a header: true when `trusted` is empty, else when
 /// it matches one of the IPs or CIDRs in it. Entries that do not parse match
 /// nothing (the panel validates them on save).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn peer_trusted(peer: IpAddr, trusted: &[String]) -> bool {
     if trusted.is_empty() {
         return true;
     }
-    let peer = match peer {
-        IpAddr::V6(v6) => unmap(v6),
-        v4 => v4,
-    };
-    trusted.iter().any(|entry| matches_entry(peer, entry))
-}
-
-fn matches_entry(peer: IpAddr, entry: &str) -> bool {
-    let (net, prefix) = match entry.split_once('/') {
-        Some((net, p)) => match p.parse::<u8>() {
-            Ok(p) => (net, Some(p)),
-            Err(_) => return false,
-        },
-        None => (entry, None),
-    };
-    let Ok(net) = net.parse::<IpAddr>() else {
-        return false;
-    };
-    match (peer, net) {
-        (IpAddr::V4(p), IpAddr::V4(n)) => {
-            let bits = prefix.unwrap_or(32);
-            if bits > 32 {
-                return false;
-            }
-            let mask = if bits == 0 {
-                0
-            } else {
-                u32::MAX << (32 - bits)
-            };
-            u32::from(p) & mask == u32::from(n) & mask
-        }
-        (IpAddr::V6(p), IpAddr::V6(n)) => {
-            let bits = prefix.unwrap_or(128);
-            if bits > 128 {
-                return false;
-            }
-            let mask = if bits == 0 {
-                0
-            } else {
-                u128::MAX << (128 - bits)
-            };
-            u128::from(p) & mask == u128::from(n) & mask
-        }
-        _ => false,
-    }
+    trusted
+        .iter()
+        .any(|entry| ParsedCidr::parse(entry).is_some_and(|c| c.matches(peer)))
 }
 
 #[cfg(test)]

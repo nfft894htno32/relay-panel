@@ -22,11 +22,10 @@ use tokio::sync::{mpsc, RwLock};
 struct ConnEntry {
     tx: mpsc::UnboundedSender<String>,
     node_id: Option<String>,
-    /// v1.2.11: the node's latest pushed NIC rate (upload, download, received
-    /// at). Lives on the connection on purpose: when the socket goes away the
-    /// entry goes with it, so a disconnected node can never keep showing its
-    /// last live figure.
-    rate: Option<(u64, u64, Instant)>,
+    /// v1.2.11 / v1.3.5: the node's latest pushed NIC rate (upload, download, received at).
+    /// Wrapped in an uncontended per-connection `std::sync::Mutex` so 2s rate frames only need
+    /// a shared `RwLock::read()` on the connection registry instead of an exclusive write lock.
+    rate: std::sync::Mutex<Option<(u64, u64, Instant)>>,
 }
 
 /// v1.2.11: a pushed rate older than this is ignored and the page falls back
@@ -76,7 +75,7 @@ impl NodeConnections {
                 ConnEntry {
                     tx,
                     node_id,
-                    rate: None,
+                    rate: std::sync::Mutex::new(None),
                 },
             );
         (conn_id, rx)
@@ -95,6 +94,7 @@ impl NodeConnections {
 
     /// Fan a message out to every live connection across every group.
     /// Dead senders (receiver dropped) are pruned opportunistically.
+    #[allow(dead_code)]
     pub async fn broadcast_all(&self, msg: &str) {
         let mut map = self.inner.write().await;
         for conns in map.values_mut() {
@@ -151,10 +151,12 @@ impl NodeConnections {
         upload_bps: u64,
         download_bps: u64,
     ) {
-        let mut map = self.inner.write().await;
-        if let Some(entry) = map.get_mut(&group_id).and_then(|c| c.get_mut(&conn_id)) {
+        // v1.3.5: shared read lock avoids write-lock contention across concurrent 2s node heartbeats.
+        let map = self.inner.read().await;
+        if let Some(entry) = map.get(&group_id).and_then(|c| c.get(&conn_id)) {
             if entry.node_id.is_some() {
-                entry.rate = Some((upload_bps, download_bps, Instant::now()));
+                *entry.rate.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((upload_bps, download_bps, Instant::now()));
             }
         }
     }
@@ -172,7 +174,8 @@ impl NodeConnections {
         let mut best: HashMap<(i64, String), (u64, u64, Instant)> = HashMap::new();
         for (&group_id, conns) in map.iter() {
             for e in conns.values() {
-                let (Some(node_id), Some(rate)) = (&e.node_id, e.rate) else {
+                let latest_rate = *e.rate.lock().unwrap_or_else(|p| p.into_inner());
+                let (Some(node_id), Some(rate)) = (&e.node_id, latest_rate) else {
                     continue;
                 };
                 if now.saturating_duration_since(rate.2) > LIVE_RATE_MAX_AGE {

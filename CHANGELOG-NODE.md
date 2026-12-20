@@ -13,6 +13,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-12-20
+
+Long-running stability, degraded-upstream resilience, and connection throughput release (protocol version unchanged; compatible with all current and older panels, with extra HTTP `304 Not Modified` savings on panel `v1.3.5+`).
+
+### Added
+
+- **TCP half-close & optional full-connection idle timeouts (`TCP_HALF_CLOSE_IDLE_SECS`, `TCP_IDLE_TIMEOUT_SECS`)**: Reclaims connections stuck in half-open/half-closed state after `60s` of zero byte movement in the remaining direction (without cutting active long downloads or rate-limited transfers), plus an opt-in bidirectional idle timeout (`0` by default) across Linux `splice()` zero-copy, userspace TCP relay, and SNI fallback paths.
+- **Outbound Happy Eyeballs (RFC 8305) & configurable connect timeout (`TCP_CONNECT_TIMEOUT_SECS`, `TCP_HAPPY_EYEBALLS_DELAY_MS`)**: Interleaves IPv6 and IPv4 targets and races staggered connection attempts (`250ms` default delay, immediate advance on fast failure, `0` for serial mode) across standard, source-IPv4-bound, and rule-diagnostic outbound TCP connections so blackholed IPv6 routes recover via IPv4 in ~250ms instead of stalling 5s.
+- **SNI fallback lifecycle cap & Linux multi-socket UDP scaling (`SNI_FALLBACK_MAX_CONNECTIONS`, `UDP_LISTENER_SOCKETS`)**: Manages SNI fallback connections under a per-port `RuleGate` (cancellable on port shutdown while preserving graceful drain, with optional concurrency cap) and supports `SO_REUSEPORT` multi-socket UDP listeners on Linux (`1` default, `auto` or `1..=16`).
+- **Relaxed config polling when WebSocket is live & HTTP `ETag`/`304` (`CONFIG_POLL_INTERVAL_WS_SECS`)**: Relaxes periodic HTTP config polling to `60s` while the WebSocket control channel is healthy, sends `If-None-Match` to skip JSON parsing and cache writes on `304 Not Modified`, synchronizes WebSocket snapshots with the HTTP ETag cache, and runs lightweight 10-second `heal_if_needed` checks so crashed or unbound listeners still self-heal every cycle.
+
+### Changed
+
+- **Lock-free DNS cache with cancel-safe singleflight & negative caching**: Rewrote `resolve_cached` with O(1) literal `SocketAddr` bypass, read-only `DashMap` hits, cancel-safe per-host singleflight `Mutex` deduplication, 3s lookup timeout, 5s negative caching (with stale-address fallback), and 10-minute idle eviction.
+- **Arc-shared SNI route snapshots & background anti-loop IP precomputation**: Replaced per-connection deep clones of `SniRouteTable` with `Arc` snapshots dropped before data transfer, pre-parsed bypass/PROXY CIDRs, and moved domain target resolution for SNI loop detection into a generation-tracked background refresher.
+- **Lock-free UDP byte accounting, single global session pruner, & change-only atomic config cache**: Switched UDP packet accounting to per-session lock-free `RuleCounterHandle`s, consolidated node-wide UDP session expiry into one background pruner with immediate listener-teardown cleanup, bounded `PerIpLimiter` under IP floods via a shared overflow bucket, enabled `RUST_LOG` (`env-filter`, default `info`) with call-site `LogThrottle` suppression on hot warn paths, and made `config-cache.json` writes change-only and atomic off the async runtime.
+
+### Fixed
+
+- **UDP port stall on unreachable/unresolvable targets**: Added exponential new-session backoff (`1s` to `30s`) without affecting active UDP sessions, and reported DNS resolution failures to `TargetSelector` so failover rules trip circuit breakers immediately.
+- **Async runtime stall on hung filesystems & false offline status during HTTP 426**: Moved all `sysinfo` disk refreshes off Tokio worker threads into 3s-bounded `spawn_blocking` tasks, and isolated `ProtocolMismatch` (426) 300s backoff to config polling so 10-second traffic and status heartbeats keep the node online for one-click upgrades.
+
 ## [1.3.1] - 2026-11-03
 
 Ships alongside panel `v1.3.1`. Adds native per-client-IP token-bucket rate limiting across raw TCP, Multi-SNI TCP, and UDP forwarding.

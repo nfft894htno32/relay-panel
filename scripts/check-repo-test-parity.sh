@@ -34,15 +34,24 @@ fi
 # helper this list already removed — reported as bogus drift.
 extract_tests() {
   local file="$1"
-  grep -oP '^\s*async fn\s+\K[a-z_][a-z0-9_]*(?=\s*\()' "$file" \
-	    | grep -vE '^(repo|cleanup|seed_group|pg_seed_group|seed_group_typed|seed_user|pg_seed_user|seed_code|pg_seed_code|balance_of|pg_balance_of|pg_url|replace_db_in_url|placeholders|_placeholders_unused)$' \
+  sed -nE 's/\r$//; s/^[[:space:]]*async fn[[:space:]]+([a-z_][a-z0-9_]*)[[:space:]]*\(.*/\1/p' "$file" \
+    | grep -vE '^(repo|cleanup|seed_group|pg_seed_group|seed_group_with_range|pg_seed_group_with_range|seed_group_typed|seed_user|pg_seed_user|seed_code|pg_seed_code|balance_of|pg_balance_of|pg_url|replace_db_in_url|placeholders|_placeholders_unused)$' \
     || true
 }
 
 # ── Load allowlist ──
 load_allowlist() {
   if [[ -f "$ALLOWLIST_FILE" ]]; then
-    grep -oP '^[a-z_][a-z0-9_]*' "$ALLOWLIST_FILE" | grep -v '^#' || true
+    sed -nE 's/\r$//; s/^([a-z_][a-z0-9_]*).*/\1/p' "$ALLOWLIST_FILE" || true
+  fi
+}
+
+count_nonempty_lines() {
+  local text="$1"
+  if [[ -z "$text" ]]; then
+    echo 0
+  else
+    printf '%s\n' "$text" | grep -c . || true
   fi
 }
 
@@ -54,13 +63,13 @@ allowlist=$(load_allowlist | sort -u)
 pg_names=$(echo "$pg_raw" | sed 's/^pg_//' | sort -u)
 
 if [[ "$verbose" -eq 1 ]]; then
-  echo "=== SQLite tests ($(echo "$sqlite_names" | grep -c .)) ==="
+  echo "=== SQLite tests ($(count_nonempty_lines "$sqlite_names")) ==="
   echo "$sqlite_names"
   echo ""
-  echo "=== PG tests ($(echo "$pg_raw" | grep -c .)) ==="
+  echo "=== PG tests ($(count_nonempty_lines "$pg_raw")) ==="
   echo "$pg_raw"
   echo ""
-  echo "=== Allowlist ($(echo "$allowlist" | grep -c .)) ==="
+  echo "=== Allowlist ($(count_nonempty_lines "$allowlist")) ==="
   echo "$allowlist"
   echo ""
 fi
@@ -97,10 +106,10 @@ if [[ -n "$only_pg_filtered" ]]; then
 fi
 
 if [[ "$exit_code" -eq 0 ]]; then
-  sqlite_count=$(echo "$sqlite_names" | grep -c . || echo 0)
-  pg_count=$(echo "$pg_raw" | grep -c . || echo 0)
+  sqlite_count=$(count_nonempty_lines "$sqlite_names")
+  pg_count=$(count_nonempty_lines "$pg_raw")
   echo "OK: sqlite_repo ($sqlite_count tests) and pg_repo ($pg_count tests) are in parity."
-  echo "    Allowlist entries: $(echo "$allowlist" | grep -c . || echo 0)"
+  echo "    Allowlist entries: $(count_nonempty_lines "$allowlist")"
 fi
 
 exit $exit_code

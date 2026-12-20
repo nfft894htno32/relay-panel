@@ -77,6 +77,8 @@ mod tests {
                 cors_origins: vec![],
                 geoip_enabled: false,
                 geoip_cache_ttl: 604_800,
+                sqlite_synchronous: Default::default(),
+                node_status_retention_days: 30,
             },
             release_cache: ReleaseCache::new(),
             node_connections: NodeConnections::new(),
@@ -85,6 +87,9 @@ mod tests {
                 std::collections::HashSet::new(),
             )),
             node_traffic_locks: crate::service::node_traffic::NodeTrafficLocks::new(),
+            legacy_status_absent: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         };
         (state, pool)
     }
@@ -473,7 +478,10 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(plain_conflict.code, 409, "plain rule on SNI port must be 409");
+        assert_eq!(
+            plain_conflict.code, 409,
+            "plain rule on SNI port must be 409"
+        );
 
         let Json(listed) = list_rules(
             AuthUser {
@@ -539,7 +547,12 @@ mod tests {
             State(state.clone()),
         )
         .await;
-        let updated = groups.data.unwrap().into_iter().find(|x| x.id == g.id).unwrap();
+        let updated = groups
+            .data
+            .unwrap()
+            .into_iter()
+            .find(|x| x.id == g.id)
+            .unwrap();
         assert_eq!(updated.sni_fallback_addr, "127.0.0.1:18443");
         assert_eq!(updated.sni_loop_bypass_ips, "");
 

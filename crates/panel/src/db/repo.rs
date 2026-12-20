@@ -105,10 +105,7 @@ pub trait UserRepository: Send + Sync {
     async fn find_password_by_id(&self, id: i64) -> Result<Option<String>, DbError>;
     /// The auth state the middleware needs in ONE query —
     /// (token_version, must_change_password, admin). None = user deleted.
-    async fn find_auth_state_by_id(
-        &self,
-        id: i64,
-    ) -> Result<Option<(i64, bool, bool)>, DbError>;
+    async fn find_auth_state_by_id(&self, id: i64) -> Result<Option<(i64, bool, bool)>, DbError>;
     async fn is_admin(&self, id: i64) -> Result<bool, DbError>;
     async fn exists_by_id(&self, id: i64) -> Result<bool, DbError>;
     async fn update_password(&self, id: i64, new_hash: &str) -> Result<u64, DbError>;
@@ -342,8 +339,21 @@ pub enum TrafficEntryResult {
     AlreadyApplied,
 }
 
+/// v1.3.5: Atomic bundle of writes performed during a single `POST /api/v1/node/report_status`.
+#[derive(Debug, Clone)]
+pub struct StatusReportWrites<'a> {
+    pub status_key: &'a str,
+    pub status_json: &'a str,
+    /// Optional `(traffic_kvs_key, traffic_record_json)` when NIC accounting/quota state changed.
+    pub traffic_record: Option<(&'a str, &'a str)>,
+    /// Optional hourly CPU/memory/connection sample (`None` for legacy nodeless reports).
+    pub metrics: Option<&'a NodeMetricSample>,
+}
+
 #[async_trait]
 pub trait TrafficRepository: Send + Sync {
+    async fn apply_status_report(&self, writes: &StatusReportWrites<'_>) -> Result<(), DbError>;
+
     async fn apply_traffic_batch_with_id(
         &self,
         group_id: i64,
@@ -520,6 +530,22 @@ pub trait KvsRepository: Send + Sync {
     async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, DbError>;
 }
 
+/// v1.3.5: Escape `\`, `%`, and `_` in a literal prefix and append `%` for `LIKE $1 ESCAPE '\'`.
+pub(crate) fn like_prefix_pattern(prefix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + 2);
+    for ch in prefix.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
 // ── Statistics ──
 
 #[async_trait]
@@ -547,4 +573,16 @@ pub trait Repository:
     + Send
     + Sync
 {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::like_prefix_pattern;
+
+    #[test]
+    fn like_prefix_pattern_escapes_backslash_percent_and_underscore() {
+        assert_eq!(like_prefix_pattern("node_status:"), r"node\_status:%");
+        assert_eq!(like_prefix_pattern(r"a\b%c_d"), r"a\\b\%c\_d%");
+        assert_eq!(like_prefix_pattern("plain"), "plain%");
+    }
 }

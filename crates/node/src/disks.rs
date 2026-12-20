@@ -259,10 +259,19 @@ pub fn collect_disks() -> Vec<DiskUsage> {
 /// still running is never joined by another: while it is, reports carry the
 /// last list it (or an earlier run) finished, and no new thread is started.
 /// Held for the node's lifetime; cheap to clone.
-#[derive(Clone, Default)]
-pub struct DiskCollector {
+#[derive(Clone)]
+pub struct DiskCollector<T = Vec<DiskUsage>> {
     running: Arc<AtomicBool>,
-    last: Arc<Mutex<Vec<DiskUsage>>>,
+    last: Arc<Mutex<T>>,
+}
+
+impl<T: Default> Default for DiskCollector<T> {
+    fn default() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            last: Arc::new(Mutex::new(T::default())),
+        }
+    }
 }
 
 /// Clears the running flag when the collection ends, by returning or by
@@ -275,16 +284,16 @@ impl Drop for ClearOnDrop {
     }
 }
 
-impl DiskCollector {
+impl<T: Clone + Send + 'static> DiskCollector<T> {
     /// The disks for a report: run `collector` on a blocking thread and wait up
     /// to `deadline` for it, unless a previous run is still going, in which
     /// case nothing is started. Either way, when the answer is not in time the
-    /// last finished list is returned (empty before the first one).
+    /// last finished value is returned (default before the first one).
     pub async fn collect(
         &self,
-        collector: impl FnOnce() -> Vec<DiskUsage> + Send + 'static,
+        collector: impl FnOnce() -> T + Send + 'static,
         deadline: Duration,
-    ) -> Vec<DiskUsage> {
+    ) -> T {
         if self
             .running
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -835,7 +844,7 @@ mod tests {
     /// A collector that panics still frees the way for the next run.
     #[tokio::test]
     async fn a_panicking_collection_clears_the_flag() {
-        let collector = DiskCollector::default();
+        let collector: DiskCollector = DiskCollector::default();
         let got = collector
             .collect(|| panic!("statvfs went wrong"), Duration::from_secs(5))
             .await;

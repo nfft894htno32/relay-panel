@@ -78,11 +78,9 @@ impl GroupRepository for SqliteRepository {
     ) -> Result<Option<String>, DbError> {
         let row: Option<(String,)> = match scope.owner_id() {
             None => sqlx::query_as("SELECT name FROM device_groups WHERE id = ?").bind(id),
-            Some(uid) => {
-                sqlx::query_as("SELECT name FROM device_groups WHERE id = ? AND uid = ?")
-                    .bind(id)
-                    .bind(uid)
-            }
+            Some(uid) => sqlx::query_as("SELECT name FROM device_groups WHERE id = ? AND uid = ?")
+                .bind(id)
+                .bind(uid),
         }
         .fetch_optional(&self.pool)
         .await?;
@@ -210,12 +208,10 @@ impl GroupRepository for SqliteRepository {
             None => sqlx::query("UPDATE device_groups SET token = ? WHERE id = ?")
                 .bind(new_token)
                 .bind(id),
-            Some(uid) => {
-                sqlx::query("UPDATE device_groups SET token = ? WHERE id = ? AND uid = ?")
-                    .bind(new_token)
-                    .bind(id)
-                    .bind(uid)
-            }
+            Some(uid) => sqlx::query("UPDATE device_groups SET token = ? WHERE id = ? AND uid = ?")
+                .bind(new_token)
+                .bind(id)
+                .bind(uid),
         }
         .execute(&self.pool)
         .await?;

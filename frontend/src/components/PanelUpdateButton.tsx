@@ -50,6 +50,18 @@ export function PanelUpdateButton({ currentVersion, targetVersion, manualUrl }: 
   // stamped after this belong to the run this page is watching.
   const prevStartedAt = useRef(0);
   const watchSince = useRef(0);
+  // v1.3.5: track post-update reload timeout across phase transition ('updating' -> 'done')
+  // so it survives the polling effect cleanup and is cleared if the component unmounts.
+  const reloadTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (reloadTimerRef.current !== null) {
+        window.clearTimeout(reloadTimerRef.current);
+        reloadTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -75,34 +87,57 @@ export function PanelUpdateButton({ currentVersion, targetVersion, manualUrl }: 
 
   useEffect(() => {
     if (phase !== 'updating') return;
+    // v1.3.5: prevent overlapping 3s health/status polls and guard state updates after cleanup.
+    let cancelled = false;
+    let inFlight = false;
     const tick = async () => {
-      // Back on a new version? That is the answer, whatever else happened.
+      if (cancelled || inFlight) return;
+      inFlight = true;
       try {
-        const h = await api.get<unknown, { status: string; version: string }>('/health');
-        if (h.version && h.version !== currentVersion) {
-          setPhase('done');
-          window.setTimeout(() => window.location.reload(), 1500);
-          return;
-        }
-      } catch {
-        /* the panel is restarting — expected, keep waiting */
-      }
-      try {
-        const r = await api.get<unknown, ApiEnvelope<PanelUpdateStatus>>('/system/panel-update');
-        if (r.code === 0 && r.data) {
-          setStatus(r.data);
-          if (r.data.started_at > prevStartedAt.current && TERMINAL.has(r.data.state)) {
-            setPhase('result');
+        // Back on a new version? That is the answer, whatever else happened.
+        try {
+          const h = await api.get<unknown, { status: string; version: string }>('/health');
+          if (cancelled) return;
+          if (h.version && h.version !== currentVersion) {
+            setPhase('done');
+            if (reloadTimerRef.current !== null) {
+              window.clearTimeout(reloadTimerRef.current);
+            }
+            reloadTimerRef.current = window.setTimeout(() => {
+              reloadTimerRef.current = null;
+              window.location.reload();
+            }, 1500);
             return;
           }
+        } catch {
+          /* the panel is restarting — expected, keep waiting */
         }
-      } catch {
-        /* restarting */
+        if (cancelled) return;
+        try {
+          const r = await api.get<unknown, ApiEnvelope<PanelUpdateStatus>>('/system/panel-update');
+          if (cancelled) return;
+          if (r.code === 0 && r.data) {
+            setStatus(r.data);
+            if (r.data.started_at > prevStartedAt.current && TERMINAL.has(r.data.state)) {
+              setPhase('result');
+              return;
+            }
+          }
+        } catch {
+          /* restarting */
+        }
+        if (!cancelled && Date.now() - watchSince.current > GIVE_UP_MS) {
+          setPhase('timeout');
+        }
+      } finally {
+        inFlight = false;
       }
-      if (Date.now() - watchSince.current > GIVE_UP_MS) setPhase('timeout');
     };
     const id = window.setInterval(tick, POLL_MS);
-    return () => window.clearInterval(id);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
   }, [phase, currentVersion]);
 
   const start = async () => {

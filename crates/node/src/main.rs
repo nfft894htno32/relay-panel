@@ -154,13 +154,37 @@ fn print_help() {
     println!("                    token from the panel UI. The node refuses to start");
     println!("                    if this is unset or still \"default-token\".)");
     println!("  POLL_INTERVAL     HTTP poll interval in seconds (default: 10)");
-    println!("  RUST_LOG          Log level, e.g. info (default: warn)");
+    println!("  RUST_LOG          Log level, e.g. info (default: info)");
+    println!("  CONFIG_POLL_INTERVAL_WS_SECS");
+    println!("                    HTTP config poll interval in seconds while WebSocket is live; 0 disables relaxation (default: 60)");
+    println!("  TCP_HALF_CLOSE_IDLE_SECS");
+    println!(
+        "                    Half-closed TCP idle timeout in seconds; 0 disables (default: 60)"
+    );
+    println!("  TCP_IDLE_TIMEOUT_SECS");
+    println!(
+        "                    Bidirectional TCP idle timeout in seconds; 0 disables (default: 0)"
+    );
+    println!("  TCP_CONNECT_TIMEOUT_SECS");
+    println!("                    Outbound TCP connect & initial write timeout in seconds, 1..=30 (default: 5)");
+    println!("  TCP_HAPPY_EYEBALLS_DELAY_MS");
+    println!("                    Happy Eyeballs dual-stack connection stagger in ms; 0 = serial (default: 250)");
+    println!("  SNI_FALLBACK_MAX_CONNECTIONS");
+    println!("                    Max concurrent fallback connections per SNI port; 0 = unlimited (default: 0)");
+    println!("  UDP_MAX_SESSIONS  Max concurrent UDP sessions node-wide (~64 KiB/session userspace buffer;");
+    println!("                    lower on small-memory machines, default: half RLIMIT_NOFILE)");
+    println!("  UDP_LISTENER_SOCKETS");
+    println!("                    Inbound UDP sockets per family on Linux (SO_REUSEPORT), 1..=16 or \"auto\";");
+    println!("                    forced to 1 on non-Linux (default: 1)");
 }
 
 /// The real service entry point. Only reached when no --version/--help flag
 /// was passed on the command line.
 async fn run() {
-    tracing_subscriber::fmt::init();
+    // node-v1.3.2 (N7): honor RUST_LOG via EnvFilter, defaulting to "info".
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    tracing_subscriber::fmt().with_env_filter(env_filter).init();
     let config = NodeConfig::load();
     let start_time = Instant::now();
 
@@ -168,6 +192,8 @@ async fn run() {
 
     let counter = Arc::new(TrafficCounter::new());
     let connections = Arc::new(ConnectionTracker::new());
+    // node-v1.3.2 (N9): single process-wide 15s UDP session expiry pruner.
+    let _udp_pruner = connections.spawn_udp_pruner();
     let metrics = Arc::new(NodeMetrics::new(&config.network_interface));
     let mut manager_inner =
         ForwarderManager::new(counter.clone(), connections.clone(), metrics.clone());
@@ -230,14 +256,25 @@ async fn run() {
         });
     }
 
+    let ws_state = Arc::new(ws_client::WsControlState::new());
+    let ws_poll_secs = poller::config_poll_interval_ws_secs();
+
     // --- Fork 1: WebSocket control channel (real-time config push) ---
     {
         let config_ws = config.clone();
         let manager_ws = manager.clone();
         let node_id_ws = node_id.clone();
         let metrics_ws = metrics.clone();
+        let ws_state_ws = ws_state.clone();
         tokio::spawn(async move {
-            ws_client::run_ws_loop(&config_ws, &manager_ws, &node_id_ws, &metrics_ws).await;
+            ws_client::run_ws_loop(
+                &config_ws,
+                &manager_ws,
+                &node_id_ws,
+                &metrics_ws,
+                &ws_state_ws,
+            )
+            .await;
         });
     }
 
@@ -246,47 +283,96 @@ async fn run() {
     // and reporting (report calls fail silently). Existing forwarding rules
     // continue working from the last successful config.
     //
-    // v0.4.0: when the panel reports a permanent config-protocol mismatch
-    // (426), we switch to a long poll interval (5 min) — polling fast is
-    // pointless because the only fix is upgrading relay-node. Transient
-    // failures keep the normal interval.
+    // node-v1.3.2 (N15 & 426 fix):
+    // - `interval` ALWAYS ticks at `config.poll_interval` (default 10s) so
+    //   `report_traffic`, `report_status`, and `heal_if_needed` NEVER stall for
+    //   5 minutes during a 426 protocol mismatch (preventing false node offline).
+    // - `mismatch_until` gates only `poller::fetch_config` for 300s on 426.
+    // - While `ws_state.is_live()` is true, `should_fetch_config` relaxes HTTP
+    //   `/config` checks to `CONFIG_POLL_INTERVAL_WS_SECS` (default 60s, using
+    //   ETag / 304 NotModified), resuming 10s polling the instant WS drops.
+    // - Any tick that did not call `apply_config` runs `mgr.heal_if_needed()`
+    //   so crashed listeners and port-bind retries still self-heal every 10s.
     let mut interval = tokio::time::interval(Duration::from_secs(config.poll_interval));
-    const MISMATCH_BACKOFF_SECS: u64 = 300; // 5 minutes
-    let mut in_mismatch_backoff = false;
     loop {
         interval.tick().await;
 
-        match poller::fetch_config(&config).await {
-            poller::FetchResult::Ok(resp) => {
-                let mut mgr = manager.lock().await;
-                mgr.apply_config(&resp).await;
-                // Recovered from a mismatch: restore the normal poll interval.
-                if in_mismatch_backoff {
-                    tracing::info!("config protocol OK again; restoring normal poll interval");
-                    interval = tokio::time::interval(Duration::from_secs(config.poll_interval));
-                    in_mismatch_backoff = false;
+        let now = Instant::now();
+        let mut applied_this_tick = false;
+        if poller::should_fetch_config(
+            now,
+            ws_state.mismatch_until(),
+            ws_state.is_live(),
+            ws_state.last_config_ok(),
+            config.poll_interval,
+            ws_poll_secs,
+        ) {
+            match poller::fetch_config(&config).await {
+                poller::FetchResult::Ok {
+                    config: resp,
+                    seq,
+                    etag,
+                } => {
+                    let applied_seq = {
+                        let mut mgr = manager.lock().await;
+                        if let Some(s) = poller::try_begin_http_apply(seq, etag) {
+                            mgr.apply_config(&resp).await;
+                            applied_this_tick = true;
+                            ws_state.mark_config_ok();
+                            if ws_state.clear_mismatch_until() {
+                                tracing::info!(
+                                    "config protocol OK again; cleared mismatch backoff"
+                                );
+                            }
+                            Some(s)
+                        } else {
+                            tracing::debug!(
+                                seq,
+                                "fetch_config: skipping stale HTTP config (newer snapshot already applied)"
+                            );
+                            None
+                        }
+                    };
+                    if let Some(s) = applied_seq {
+                        poller::save_cache_for_seq(&resp, s).await;
+                    }
                 }
-            }
-            poller::FetchResult::ProtocolMismatch => {
-                // Permanent: upgrade required. Switch to a long interval if we
-                // haven't already (avoids re-logging every tick).
-                if !in_mismatch_backoff {
-                    tracing::warn!(
-                        "switching poll interval to {}s due to config protocol mismatch",
-                        MISMATCH_BACKOFF_SECS
+                poller::FetchResult::NotModified => {
+                    ws_state.mark_config_ok();
+                    if ws_state.clear_mismatch_until() {
+                        tracing::info!("config protocol OK again (304); cleared mismatch backoff");
+                    }
+                }
+                poller::FetchResult::Stale => {
+                    tracing::debug!(
+                        "fetch_config: superseded by newer snapshot; keeping current config"
                     );
-                    interval = tokio::time::interval(Duration::from_secs(MISMATCH_BACKOFF_SECS));
-                    in_mismatch_backoff = true;
+                }
+                poller::FetchResult::ProtocolMismatch => {
+                    let already_in_backoff = ws_state.set_mismatch_until(
+                        Instant::now() + Duration::from_secs(poller::MISMATCH_BACKOFF_SECS),
+                    );
+                    if !already_in_backoff {
+                        tracing::warn!(
+                            "backing off config fetches for {}s due to config protocol mismatch \
+                             (10s traffic and status reporting continue)",
+                            poller::MISMATCH_BACKOFF_SECS
+                        );
+                    }
+                }
+                poller::FetchResult::Transient => {
+                    if ws_state.clear_mismatch_until() {
+                        // Was in mismatch backoff but now it's a different error —
+                        // could mean the panel is restarting during an upgrade.
+                        tracing::info!("cleared config mismatch backoff after transient error");
+                    }
                 }
             }
-            poller::FetchResult::Transient => {
-                if in_mismatch_backoff {
-                    // Was in mismatch backoff but now it's a different error —
-                    // could mean the panel was upgraded. Restore normal interval.
-                    interval = tokio::time::interval(Duration::from_secs(config.poll_interval));
-                    in_mismatch_backoff = false;
-                }
-            }
+        }
+
+        if !applied_this_tick {
+            let mut mgr = manager.lock().await;
+            mgr.heal_if_needed().await;
         }
 
         // Report traffic + status (failures are logged but don't crash).

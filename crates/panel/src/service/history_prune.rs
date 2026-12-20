@@ -43,11 +43,16 @@ pub fn spawn(state: AppState) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(TICK);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // v1.3.5: consume tokio::time::interval's immediate t=0ms tick so after a panel outage
+        // or backup restore, online nodes have a full hour to send heartbeats / reconnect WS
+        // before any stale-node retention sweep executes.
+        ticker.tick().await;
         tracing::info!(
-            "history sweeper started (traffic {}d, node metrics {}d, audit {}d, tick {}s)",
+            "history sweeper started (traffic {}d, node metrics {}d, audit {}d, stale nodes {}d, tick {}s)",
             RETENTION_DAYS,
             METRICS_RETENTION_DAYS,
             crate::service::audit::RETENTION_DAYS,
+            state.config.node_status_retention_days,
             TICK.as_secs()
         );
         loop {
@@ -115,6 +120,133 @@ pub fn spawn(state: AppState) {
                 ),
                 Err(e) => tracing::error!("traffic-batches: prune failed: {}", e),
             }
+
+            // v1.3.5: prune long-offline node records and orphaned expired GeoIP cache entries.
+            prune_stale_nodes_and_geoip(&state).await;
         }
     });
+}
+
+/// v1.3.5: Standalone sweep callable directly by unit tests (without waiting for the 1h interval).
+///
+/// 1. When `config.node_status_retention_days > 0`, prunes `node_status:*` records whose `last_seen`
+///    is strictly older than `now - retention_days` and that have no live WS control channel,
+///    re-verifying both conditions inside the per-node lock and skipping any unparseable `last_seen`.
+/// 2. Scans all remaining `node_status:*` rows for referenced public IPs, then deletes any
+///    unreferenced `geoip:*` cache entry whose `cached_at` has exceeded `config.geoip_cache_ttl`.
+pub async fn prune_stale_nodes_and_geoip(state: &AppState) {
+    use std::collections::HashSet;
+
+    let retention_days = state
+        .config
+        .node_status_retention_days
+        .min(crate::config::MAX_NODE_STATUS_RETENTION_DAYS);
+
+    if retention_days > 0 {
+        if let Some(delta) = i64::try_from(retention_days)
+            .ok()
+            .and_then(chrono::TimeDelta::try_days)
+        {
+            let cutoff = chrono::Utc::now() - delta;
+            match state.db.scan_prefix("node_status:").await {
+                Ok(rows) => {
+                    let ws_live = state.node_connections.connected_nodes().await;
+                    let mut pruned = 0u64;
+                    for (key, value) in &rows {
+                        let Some((group_id, node_id_opt)) =
+                            crate::api::stats::parse_status_key(key)
+                        else {
+                            continue;
+                        };
+                        let Some(last_seen) = crate::api::stats::status_last_seen(value) else {
+                            continue;
+                        };
+                        if last_seen >= cutoff {
+                            continue;
+                        }
+                        if let Some(nid) = node_id_opt.map(str::trim).filter(|s| !s.is_empty()) {
+                            if ws_live.contains(&(group_id, nid.to_string())) {
+                                continue;
+                            }
+                        }
+                        match crate::service::node_cleanup::prune_stale_node_if_expired(
+                            state,
+                            group_id,
+                            node_id_opt,
+                            cutoff,
+                        )
+                        .await
+                        {
+                            Ok(n) => pruned += n,
+                            Err(e) => {
+                                tracing::warn!("stale-node-prune: failed for {}: {}", key, e);
+                            }
+                        }
+                    }
+                    if pruned > 0 {
+                        tracing::info!(
+                            "stale-node-prune: pruned {} offline node record(s) older than {}d",
+                            pruned,
+                            retention_days
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("stale-node-prune: scan_prefix(node_status:) failed: {}", e);
+                    return;
+                }
+            }
+        }
+    }
+
+    // Sweep orphaned + expired `geoip:*` entries not referenced by any remaining `node_status:*`.
+    let remaining_statuses = match state.db.scan_prefix("node_status:").await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!(
+                "geoip-prune: scan_prefix(node_status:) failed ({}); skipping orphan geoip sweep",
+                e
+            );
+            return;
+        }
+    };
+    let mut referenced_ips: HashSet<String> = HashSet::new();
+    for (_, raw) in &remaining_statuses {
+        if let Some(ips) = crate::api::stats::public_ips_from_status_json(raw) {
+            referenced_ips.extend(ips);
+        }
+    }
+
+    let geoip_rows = match state.db.scan_prefix("geoip:").await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::warn!("geoip-prune: scan_prefix(geoip:) failed: {}", e);
+            return;
+        }
+    };
+    let now_ts = chrono::Utc::now().timestamp();
+    let ttl_secs = i64::try_from(state.config.geoip_cache_ttl).unwrap_or(i64::MAX);
+    let mut geoip_pruned = 0u64;
+    for (key, raw) in &geoip_rows {
+        let Some(ip) = key.strip_prefix("geoip:") else {
+            continue;
+        };
+        if referenced_ips.contains(ip) {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<crate::api::geoip::GeoIpEntry>(raw) {
+            if now_ts.saturating_sub(entry.cached_at) >= ttl_secs {
+                match state.db.delete(key).await {
+                    Ok(n) => geoip_pruned += n,
+                    Err(e) => tracing::warn!("geoip-prune: delete {} failed: {}", key, e),
+                }
+            }
+        }
+    }
+    if geoip_pruned > 0 {
+        tracing::info!(
+            "geoip-prune: pruned {} orphaned expired geoip cache row(s)",
+            geoip_pruned
+        );
+    }
 }

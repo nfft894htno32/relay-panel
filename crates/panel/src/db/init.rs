@@ -6,16 +6,27 @@ use crate::service::password::{generate_password, validate_password};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use std::str::FromStr;
 
+#[allow(dead_code)]
 pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
-    // Parse the connection string and force three critical PRAGMAs that
-    // prevent the most common SQLite pain points under concurrent load:
+    // v1.3.5: default entry point keeps `normal` synchronous mode for existing callers/tests
+    // without touching process-global environment variables.
+    init_db_with_synchronous(database_url, crate::config::SqliteSynchronous::Normal).await
+}
+
+/// v1.3.5: initialize SQLite with an explicit `SqliteSynchronous` mode plus WAL size/memory tuning.
+pub async fn init_db_with_synchronous(
+    database_url: &str,
+    synchronous: crate::config::SqliteSynchronous,
+) -> Result<SqlitePool, sqlx::Error> {
+    // Parse the connection string and force critical PRAGMAs that prevent the
+    // most common SQLite pain points under concurrent load:
     //
-    //   journal_mode=WAL  — allows concurrent readers + 1 writer without
-    //     "database is locked" on multi-node traffic reporting.
-    //   busy_timeout=5000 — if a write lock IS contended, wait up to 5s
-    //     before erroring instead of failing instantly.
-    //   foreign_keys=ON   — enques FK constraints (currently worked around
-    //     by manual cascade in delete_user, but this catches future leaks).
+    //   journal_mode=WAL             — concurrent readers + 1 writer.
+    //   synchronous=NORMAL|FULL      — configurable via SQLITE_SYNCHRONOUS (default NORMAL).
+    //   journal_size_limit=67108864  — cap WAL file reuse/growth at 64 MiB after checkpoints.
+    //   temp_store=MEMORY            — keep temporary B-trees / GROUP BY tables in RAM.
+    //   busy_timeout=5000            — wait up to 5s on contended write locks.
+    //   foreign_keys=ON              — enforce FK constraints on runtime connections.
     //
     // NOTE: foreign_keys is intentionally NOT set via SqliteConnectOptions here.
     // That pragma would be re-applied on every NEW pool connection, overriding
@@ -27,6 +38,9 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
     // on every new connection, so they apply pool-wide.
     let opts = SqliteConnectOptions::from_str(database_url)?
         .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .synchronous(synchronous.to_sqlx())
+        .pragma("journal_size_limit", "67108864")
+        .pragma("temp_store", "MEMORY")
         .busy_timeout(std::time::Duration::from_secs(5))
         .create_if_missing(true);
 
@@ -58,6 +72,10 @@ pub async fn init_db(database_url: &str) -> Result<SqlitePool, sqlx::Error> {
         .max_connections(5)
         .connect_with(opts)
         .await?;
+    tracing::info!(
+        sqlite_synchronous = synchronous.as_str(),
+        "SQLite pool initialized (journal_mode=WAL, journal_size_limit=64MB, temp_store=MEMORY)"
+    );
 
     // Replace the SCHEMA_SQL placeholder password with a real bcrypt hash of
     // the initial password — but ONLY when the stored password is still the
@@ -262,5 +280,72 @@ mod initial_password_tests {
 
         std::env::remove_var("ADMIN_INITIAL_PASSWORD");
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[cfg(test)]
+mod pragma_tests {
+    use super::*;
+    use crate::config::SqliteSynchronous;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_temp_db_url(label: &str) -> String {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "rp-sqlite-pragma-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        format!(
+            "sqlite:{}?mode=rwc",
+            dir.join(format!("{label}.db")).display()
+        )
+    }
+
+    /// v1.3.5: verify temp file SQLite pools apply synchronous=1 (normal) / 2 (full),
+    /// journal_size_limit=67108864 (64MB), and temp_store=2 (MEMORY).
+    #[tokio::test]
+    async fn init_db_with_synchronous_applies_wal_and_synchronous_pragmas() {
+        let normal_url = unique_temp_db_url("normal");
+        let pool_normal = init_db_with_synchronous(&normal_url, SqliteSynchronous::Normal)
+            .await
+            .expect("init normal db");
+        let sync_normal: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&pool_normal)
+            .await
+            .unwrap();
+        let journal_limit: i64 = sqlx::query_scalar("PRAGMA journal_size_limit")
+            .fetch_one(&pool_normal)
+            .await
+            .unwrap();
+        let temp_store: i64 = sqlx::query_scalar("PRAGMA temp_store")
+            .fetch_one(&pool_normal)
+            .await
+            .unwrap();
+        assert_eq!(sync_normal, 1, "PRAGMA synchronous=NORMAL must be 1");
+        assert_eq!(
+            journal_limit, 67_108_864,
+            "PRAGMA journal_size_limit must be 64 MiB"
+        );
+        assert_eq!(temp_store, 2, "PRAGMA temp_store=MEMORY must be 2");
+        pool_normal.close().await;
+
+        let full_url = unique_temp_db_url("full");
+        let pool_full = init_db_with_synchronous(&full_url, SqliteSynchronous::Full)
+            .await
+            .expect("init full db");
+        let sync_full: i64 = sqlx::query_scalar("PRAGMA synchronous")
+            .fetch_one(&pool_full)
+            .await
+            .unwrap();
+        assert_eq!(sync_full, 2, "PRAGMA synchronous=FULL must be 2");
+        pool_full.close().await;
     }
 }

@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS kvs (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_kvs_key_pattern ON kvs (key text_pattern_ops);
 
 CREATE TABLE IF NOT EXISTS schema_version (
     version INTEGER PRIMARY KEY,
@@ -269,10 +270,12 @@ pub async fn run_pg_migrations(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     ] {
         sqlx::query(stmt).execute(&mut *tx).await?;
     }
-    sqlx::query("INSERT INTO schema_version (version) VALUES ($1) ON CONFLICT (version) DO NOTHING")
-        .bind(PG_SCHEMA_VERSION)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO schema_version (version) VALUES ($1) ON CONFLICT (version) DO NOTHING",
+    )
+    .bind(PG_SCHEMA_VERSION)
+    .execute(&mut *tx)
+    .await?;
     tx.commit().await?;
 
     Ok(())

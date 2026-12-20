@@ -26,6 +26,55 @@ use relay_shared::protocol::TrafficEntry;
 //   - only after COMMIT succeeds do we return Ok(vec![Ok]).
 #[async_trait]
 impl TrafficRepository for SqliteRepository {
+    async fn apply_status_report(&self, writes: &StatusReportWrites<'_>) -> Result<(), DbError> {
+        // v1.3.5: combine `node_status:*`, optional `node_traffic:*`, and optional
+        // `node_metrics_history` into a single serialized write transaction so 3 separate
+        // heartbeats writes pay only 1 WAL commit / lock acquisition and roll back atomically.
+        let mut tx = self.begin_write().await?;
+        sqlx::query("INSERT OR REPLACE INTO kvs (key, value) VALUES (?, ?)")
+            .bind(writes.status_key)
+            .bind(writes.status_json)
+            .execute(&mut *tx)
+            .await?;
+        if let Some((traffic_key, traffic_json)) = writes.traffic_record {
+            sqlx::query("INSERT OR REPLACE INTO kvs (key, value) VALUES (?, ?)")
+                .bind(traffic_key)
+                .bind(traffic_json)
+                .execute(&mut *tx)
+                .await?;
+        }
+        if let Some(m) = writes.metrics {
+            sqlx::query(
+                "INSERT INTO node_metrics_history \
+                     (node_id, group_id, hour_ts, samples, cpu_sum, cpu_max, \
+                      mem_sum, mem_max, conn_sum, conn_max) \
+                 VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?) \
+                 ON CONFLICT(node_id, hour_ts) DO UPDATE SET \
+                     group_id = excluded.group_id, \
+                     samples  = node_metrics_history.samples + 1, \
+                     cpu_sum  = node_metrics_history.cpu_sum + excluded.cpu_sum, \
+                     cpu_max  = MAX(node_metrics_history.cpu_max, excluded.cpu_max), \
+                     mem_sum  = node_metrics_history.mem_sum + excluded.mem_sum, \
+                     mem_max  = MAX(node_metrics_history.mem_max, excluded.mem_max), \
+                     conn_sum = node_metrics_history.conn_sum + excluded.conn_sum, \
+                     conn_max = MAX(node_metrics_history.conn_max, excluded.conn_max)",
+            )
+            .bind(&m.node_id)
+            .bind(m.group_id)
+            .bind(&m.hour_ts)
+            .bind(m.cpu)
+            .bind(m.cpu)
+            .bind(m.mem)
+            .bind(m.mem)
+            .bind(m.connections)
+            .bind(m.connections)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn apply_traffic_batch_with_id(
         &self,
         group_id: i64,
@@ -79,8 +128,10 @@ impl TrafficRepository for SqliteRepository {
         // Aggregate duplicate rule_ids INTO ONE delta first so the per-rule
         // overflow check below sees the true batch total, not a per-row slice.
         // (Rule keyed by id; we resolve owner/uid in pass 2.)
-        let mut rule_delta: std::collections::HashMap<i64, (u64, u64)> =
-            std::collections::HashMap::new();
+        // v1.3.5: use BTreeMap so rule_delta iterates in deterministic ascending `rule_id` order
+        // (matching PG's deadlock-free lock ordering) and user_delta coalesces per-owner charges.
+        let mut rule_delta: std::collections::BTreeMap<i64, (u64, u64)> =
+            std::collections::BTreeMap::new();
         for entry in entries {
             if entry.upload > i64::MAX as u64 || entry.download > i64::MAX as u64 {
                 let _ = tx.rollback().await;
@@ -112,7 +163,8 @@ impl TrafficRepository for SqliteRepository {
             billed_delta: i64,
         }
         let mut resolved: Vec<Resolved> = Vec::with_capacity(rule_delta.len());
-        let mut user_delta: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        let mut user_delta: std::collections::BTreeMap<i64, i64> =
+            std::collections::BTreeMap::new();
         for (rule_id, (dup, ddown)) in &rule_delta {
             let rule_delta_sum = match dup.checked_add(*ddown) {
                 Some(v) if v <= i64::MAX as u64 => v as i64,
@@ -195,13 +247,8 @@ impl TrafficRepository for SqliteRepository {
             .bind(r.rule_id)
             .execute(&mut *tx)
             .await?;
-            sqlx::query("UPDATE users SET traffic_used = traffic_used + ? WHERE id = ?")
-                .bind(r.billed_delta)
-                .bind(r.uid)
-                .execute(&mut *tx)
-                .await?;
             // v1.2.0: history accumulates the SAME billed_delta charged to the
-            // user above — inside the same tx, so the chart and the quota can
+            // user below — inside the same tx, so the chart and the quota can
             // never disagree, not even by a crashed half-batch.
             sqlx::query(
                 "INSERT INTO traffic_history \
@@ -226,6 +273,15 @@ impl TrafficRepository for SqliteRepository {
             .bind(r.billed_delta)
             .execute(&mut *tx)
             .await?;
+        }
+
+        // v1.3.5: coalesce `UPDATE users` to at most 1 UPDATE per distinct `owner_id` in ascending order.
+        for (&uid, &billed_delta) in &user_delta {
+            sqlx::query("UPDATE users SET traffic_used = traffic_used + ? WHERE id = ?")
+                .bind(billed_delta)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
         }
 
         tx.commit().await?;

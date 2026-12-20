@@ -6,9 +6,13 @@
 //! (business `code` in the JSON body, GeoIP fire-and-forget, status JSON
 //! assembly).
 
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Mutex;
+
 use crate::db::error::DbError;
 use crate::db::repo::TrafficEntryResult;
 use crate::db::Repository;
+use crate::service::node_traffic::NodeTrafficLocks;
 use relay_shared::protocol::TrafficEntry;
 
 /// Outcome of applying a node traffic report. The handler maps each variant to
@@ -104,14 +108,52 @@ pub async fn apply_traffic_report(
 /// Safety: only matches on public_ip, so a DIFFERENT physical node still
 /// running an old version (different IP, same group) is NOT deleted — it keeps
 /// reporting into its legacy key until it too upgrades.
-pub async fn cleanup_legacy_status(db: &dyn Repository, group_id: i64, ip: &str) {
+///
+/// v1.3.5: caches confirmed absence in `legacy_status_absent` (`Ok(None)`, or IP match +
+/// successful `db.delete`) so steady-state heartbeats never re-query `node_status:{group_id}`,
+/// and serializes deletion under `NodeTrafficLocks`.
+pub async fn cleanup_legacy_status(
+    db: &dyn Repository,
+    locks: &NodeTrafficLocks,
+    legacy_status_absent: &Mutex<HashSet<i64>>,
+    group_id: i64,
+    ip: &str,
+) {
+    if legacy_status_absent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&group_id)
+    {
+        return;
+    }
+
+    let legacy_node_key = group_id.to_string();
+    let guard = locks.lock(&legacy_node_key).await;
+
+    if legacy_status_absent
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&group_id)
+    {
+        locks.remove_if_uncontended(&legacy_node_key, &guard).await;
+        return;
+    }
+
     let legacy_key = format!("node_status:{}", group_id);
     // Read the legacy value; only delete if its public_ip matches this node.
     let value = match db.get(&legacy_key).await {
         Ok(Some(v)) => v,
-        Ok(None) => return,
+        Ok(None) => {
+            legacy_status_absent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(group_id);
+            locks.remove_if_uncontended(&legacy_node_key, &guard).await;
+            return;
+        }
         Err(e) => {
             tracing::warn!("cleanup_legacy_status: kvs get failed: {}", e);
+            locks.remove_if_uncontended(&legacy_node_key, &guard).await;
             return;
         }
     };
@@ -120,16 +162,24 @@ pub async fn cleanup_legacy_status(db: &dyn Repository, group_id: i64, ip: &str)
         .and_then(|v| v.get("public_ip").and_then(|p| p.as_str()).map(|p| p == ip))
         .unwrap_or(false);
     if matches_ip {
-        let _ = db
-            .delete(&legacy_key)
-            .await
-            .map_err(|e| tracing::warn!("cleanup_legacy_status: kvs delete failed: {}", e));
-        tracing::info!(
-            "cleaned up legacy node_status:{} (upgraded node_id, same public_ip {})",
-            group_id,
-            ip
-        );
+        match db.delete(&legacy_key).await {
+            Ok(_) => {
+                legacy_status_absent
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(group_id);
+                tracing::info!(
+                    "cleaned up legacy node_status:{} (upgraded node_id, same public_ip {})",
+                    group_id,
+                    ip
+                );
+            }
+            Err(e) => {
+                tracing::warn!("cleanup_legacy_status: kvs delete failed: {}", e);
+            }
+        }
     }
+    locks.remove_if_uncontended(&legacy_node_key, &guard).await;
 }
 
 /// Delete every node_status row of `group_id`: the per-node keys
@@ -140,22 +190,63 @@ pub async fn cleanup_legacy_status(db: &dyn Repository, group_id: i64, ip: &str)
 ///
 /// Matches the exact group segment, so group 1 never takes group 10's rows
 /// with it. Returns how many rows were deleted.
-pub async fn remove_group_status(db: &dyn Repository, group_id: i64) -> Result<u64, DbError> {
-    let legacy_key = format!("node_status:{}", group_id);
-    let per_node_prefix = format!("{}:", legacy_key);
-    let mut removed = 0;
-    for (key, _) in db.scan_prefix(&legacy_key).await? {
-        if key == legacy_key || key.starts_with(&per_node_prefix) {
-            removed += db.delete(&key).await?;
+///
+/// v1.3.5: acquires `NodeTrafficLocks` per `node_key` before deleting KVS keys and cleans up
+/// uncontended lock entries while holding each guard.
+pub async fn remove_group_status(
+    db: &dyn Repository,
+    locks: &NodeTrafficLocks,
+    group_id: i64,
+) -> Result<u64, DbError> {
+    let gid_str = group_id.to_string();
+    let gid_colon = format!("{gid_str}:");
+
+    let mut node_keys: BTreeSet<String> = BTreeSet::new();
+    let status_legacy = format!("node_status:{group_id}");
+    for (key, _) in db.scan_prefix(&status_legacy).await? {
+        if let Some(nk) = key.strip_prefix("node_status:") {
+            if nk == gid_str || nk.starts_with(&gid_colon) {
+                node_keys.insert(nk.to_string());
+            }
         }
     }
-    // The admin's names for those nodes go with them.
     let label_prefix = format!("{}{}:", crate::service::node_labels::LABEL_PREFIX, group_id);
     for (key, _) in db.scan_prefix(&label_prefix).await? {
-        removed += db.delete(&key).await?;
+        if let Some(nk) = key.strip_prefix(crate::service::node_labels::LABEL_PREFIX) {
+            if nk.starts_with(&gid_colon) {
+                node_keys.insert(nk.to_string());
+            }
+        }
     }
-    // Per-node traffic quota records belong to this group's nodes as well.
-    removed += crate::service::node_traffic::remove_group_records(db, group_id).await?;
+    let traffic_legacy = format!(
+        "{}{}",
+        crate::service::node_traffic::NODE_TRAFFIC_PREFIX,
+        group_id
+    );
+    for (key, _) in db.scan_prefix(&traffic_legacy).await? {
+        if let Some(nk) = key.strip_prefix(crate::service::node_traffic::NODE_TRAFFIC_PREFIX) {
+            if nk == gid_str || nk.starts_with(&gid_colon) {
+                node_keys.insert(nk.to_string());
+            }
+        }
+    }
+
+    let mut removed = 0;
+    for node_key in node_keys {
+        let guard = locks.lock(&node_key).await;
+        removed += db.delete(&format!("node_status:{node_key}")).await?;
+        if node_key.starts_with(&gid_colon) {
+            removed += db
+                .delete(&format!(
+                    "{}{}",
+                    crate::service::node_labels::LABEL_PREFIX,
+                    node_key
+                ))
+                .await?;
+        }
+        removed += crate::service::node_traffic::delete_record(db, &node_key).await?;
+        locks.remove_if_uncontended(&node_key, &guard).await;
+    }
     Ok(removed)
 }
 
@@ -218,6 +309,8 @@ mod tests {
     #[tokio::test]
     async fn legacy_status_same_ip_is_cleaned() {
         let pool = kvs_pool().await;
+        let locks = NodeTrafficLocks::new();
+        let absent = Mutex::new(HashSet::new());
         put_status(
             &pool,
             "node_status:5",
@@ -225,10 +318,14 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .await;
-        cleanup_legacy_status(&repo(&pool), 5, "1.2.3.4").await;
+        cleanup_legacy_status(&repo(&pool), &locks, &absent, 5, "1.2.3.4").await;
         assert!(
             !exists(&pool, "node_status:5").await,
             "legacy entry with matching IP must be deleted"
+        );
+        assert!(
+            absent.lock().unwrap().contains(&5),
+            "deleted legacy key must mark group_id absent"
         );
     }
 
@@ -237,6 +334,8 @@ mod tests {
     #[tokio::test]
     async fn legacy_status_different_ip_is_kept() {
         let pool = kvs_pool().await;
+        let locks = NodeTrafficLocks::new();
+        let absent = Mutex::new(HashSet::new());
         put_status(
             &pool,
             "node_status:5",
@@ -244,10 +343,14 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .await;
-        cleanup_legacy_status(&repo(&pool), 5, "1.2.3.4").await;
+        cleanup_legacy_status(&repo(&pool), &locks, &absent, 5, "1.2.3.4").await;
         assert!(
             exists(&pool, "node_status:5").await,
             "legacy entry with a DIFFERENT IP must be kept (another node)"
+        );
+        assert!(
+            !absent.lock().unwrap().contains(&5),
+            "different-IP legacy entry must NOT mark group_id absent"
         );
     }
 
@@ -255,23 +358,26 @@ mod tests {
     #[tokio::test]
     async fn legacy_cleanup_noop_when_absent() {
         let pool = kvs_pool().await;
-        cleanup_legacy_status(&repo(&pool), 5, "1.2.3.4").await;
-        // Just must not panic / error.
+        let locks = NodeTrafficLocks::new();
+        let absent = Mutex::new(HashSet::new());
+        cleanup_legacy_status(&repo(&pool), &locks, &absent, 5, "1.2.3.4").await;
+        assert!(absent.lock().unwrap().contains(&5));
     }
 
-    /// An offline node's row is never removed by age: it stays until an admin
-    /// deletes it (or its group). A report from another node must not touch it
-    /// either, and its last_seen stays readable so it shows as offline.
+    /// An offline node's row is never removed by `cleanup_legacy_status`: a
+    /// report from another node leaves sibling per-node rows untouched.
     #[tokio::test]
     async fn long_offline_status_is_kept_and_still_offline() {
         let pool = kvs_pool().await;
+        let locks = NodeTrafficLocks::new();
+        let absent = Mutex::new(HashSet::new());
         let old = (chrono::Utc::now() - chrono::Duration::days(30)).to_rfc3339();
         let fresh = chrono::Utc::now().to_rfc3339();
         put_status(&pool, "node_status:1:old", Some("1.1.1.1"), &old).await;
         put_status(&pool, "node_status:1:new", Some("2.2.2.2"), &fresh).await;
         // The only cleanup that runs on a report removes the reporting node's
         // own legacy key; it must leave other nodes' rows alone.
-        cleanup_legacy_status(&repo(&pool), 1, "2.2.2.2").await;
+        cleanup_legacy_status(&repo(&pool), &locks, &absent, 1, "2.2.2.2").await;
         assert!(
             exists(&pool, "node_status:1:old").await,
             "a node offline for 30 days must still be listed"

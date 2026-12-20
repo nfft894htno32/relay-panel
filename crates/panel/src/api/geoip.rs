@@ -216,9 +216,29 @@ fn is_cache_fresh(cached_at: i64, now: i64, ttl_secs: i64) -> bool {
 /// None on any miss/parse error (the UI shows "未知"). Stale entries (past
 /// TTL) are still returned — the asynchronous refresher at report_status time
 /// will replace them; a stale country is better than no country.
+#[allow(dead_code)]
 pub async fn read_cache(db: &dyn KvsRepository, ip: &str) -> Option<GeoIpEntry> {
     let raw = db.get(&format!("geoip:{ip}")).await.ok().flatten()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// v1.3.5: Batch-read all cached GeoIP entries (`geoip:*`) in one prefix scan for `GET /nodes`.
+/// Like [`read_cache`], expired entries are deliberately retained (a stale flag is better than none;
+/// background `report_status` refreshes live IPs and `history_prune` sweeps orphaned expired rows).
+pub async fn read_all_cached(
+    db: &dyn KvsRepository,
+) -> Result<std::collections::HashMap<String, GeoIpEntry>, crate::db::error::DbError> {
+    let rows = db.scan_prefix("geoip:").await?;
+    let mut out = std::collections::HashMap::with_capacity(rows.len());
+    for (key, raw) in rows {
+        let Some(ip) = key.strip_prefix("geoip:") else {
+            continue;
+        };
+        if let Ok(entry) = serde_json::from_str::<GeoIpEntry>(&raw) {
+            out.insert(ip.to_string(), entry);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

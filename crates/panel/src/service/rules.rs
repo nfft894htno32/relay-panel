@@ -366,8 +366,8 @@ pub async fn create_rule(
     validate_inbound_group(db, req.device_group_in, "create_rule").await?;
 
     let protocol_str = protocol_to_str(&req.protocol);
-    let sni = normalize_sni(req.sni.as_deref(), protocol_str)
-        .map_err(CreateRuleError::BadRequest)?;
+    let sni =
+        normalize_sni(req.sni.as_deref(), protocol_str).map_err(CreateRuleError::BadRequest)?;
 
     let targets = normalize_rule_targets(req.targets.clone(), &req.target_addr, req.target_port)
         .map_err(|msg| CreateRuleError::BadRequest(msg.into()))?;
@@ -438,14 +438,10 @@ pub async fn create_rule(
             .await
         {
             Ok(id) => break Ok(id),
-            Err(DbError::PortConflict | DbError::UniqueViolation)
-                if req.listen_port.is_some() =>
-            {
+            Err(DbError::PortConflict | DbError::UniqueViolation) if req.listen_port.is_some() => {
                 break Err(DbError::PortConflict);
             }
-            Err(DbError::PortConflict | DbError::UniqueViolation)
-                if attempt + 1 < max_attempts =>
-            {
+            Err(DbError::PortConflict | DbError::UniqueViolation) if attempt + 1 < max_attempts => {
                 attempt += 1;
                 last_port = None;
                 continue;
@@ -598,10 +594,7 @@ pub async fn update_rule(
     let pp_touched = req.proxy_protocol_send.is_some()
         || req.proxy_protocol_accept.is_some()
         || req.proxy_protocol_trusted.is_some();
-    let proxy_protocol = if pp_touched
-        || req.protocol.is_some()
-        || req.device_group_in.is_some()
-    {
+    let proxy_protocol = if pp_touched || req.protocol.is_some() || req.device_group_in.is_some() {
         let eff_group = req.device_group_in.unwrap_or(existing.device_group_in);
         let eff_send = req
             .proxy_protocol_send

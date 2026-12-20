@@ -288,7 +288,10 @@ pub async fn get_node_status(
     let traffic_records = match crate::service::node_traffic::all_records(state.db.as_ref()).await {
         Ok(m) => m,
         Err(e) => {
-            tracing::warn!("get_node_status: loading node traffic records failed: {}", e);
+            tracing::warn!(
+                "get_node_status: loading node traffic records failed: {}",
+                e
+            );
             Default::default()
         }
     };
@@ -314,16 +317,31 @@ pub async fn get_node_status(
     // endpoint uses, so the admin /nodes board and the user /nodes/shared board
     // never disagree about who's online. The frontend must NOT recompute it.
     let now = chrono::Utc::now();
-    // The panel-wide group display order, read once. The page lists groups by
-    // it; a group missing here (its record outlived it) just sorts last.
-    let sort_orders: std::collections::HashMap<i64, i32> = match state.db.list_groups(&scope).await
-    {
-        Ok(groups) => groups.into_iter().map(|g| (g.id, g.sort_order)).collect(),
-        Err(e) => {
-            tracing::warn!("get_node_status: list_groups failed: {}", e);
-            Default::default()
-        }
-    };
+    // v1.3.5: load visible groups ONCE into `(name, sort_order)` map instead of N per-row SQL
+    // queries. If `list_groups` fails transiently, fall back to per-row `find_name_by_id` while
+    // strictly dropping rows on `Ok(None)` OR `Err` for non-admins (closing the error leak).
+    let groups_map: Option<std::collections::HashMap<i64, (String, i32)>> =
+        match state.db.list_groups(&scope).await {
+            Ok(groups) => Some(
+                groups
+                    .into_iter()
+                    .map(|g| (g.id, (g.name, g.sort_order)))
+                    .collect(),
+            ),
+            Err(e) => {
+                tracing::warn!(
+                    "get_node_status: list_groups failed, falling back to per-row lookup: {}",
+                    e
+                );
+                None
+            }
+        };
+
+    // v1.3.5: lazily populated on the first visible node that carries a non-empty public IP,
+    // replacing up to 2N individual `kvs` queries with at most 1 `scan_prefix("geoip:")`.
+    let mut geoip_cache: Option<std::collections::HashMap<String, crate::api::geoip::GeoIpEntry>> =
+        None;
+
     for (key, value) in &rows {
         let (group_id, node_id_from_key) = match parse_status_key(key) {
             Some(parsed) => parsed,
@@ -334,28 +352,42 @@ pub async fn get_node_status(
             Err(_) => continue,
         };
 
-        // Look up the group name from device_groups, scoped to the caller.
-        // For a non-admin, a None result means the group is gone OR not theirs —
-        // either way the row is dropped so users only see their own nodes.
-        let group_name = match state.db.find_name_by_id(group_id, &scope).await {
-            Ok(Some(n)) => Some(n),
-            Ok(None) => {
-                if scope.owner_id().is_some() {
-                    // Non-admin: not our group (or gone) → hide this status row.
-                    continue;
+        let (group_name, group_sort_order): (Option<String>, Option<i32>) =
+            if let Some(ref map) = groups_map {
+                match map.get(&group_id) {
+                    Some((name, order)) => (Some(name.clone()), Some(*order)),
+                    None => {
+                        if scope.owner_id().is_some() {
+                            // Non-admin: group not owned by caller (or deleted) -> hide row.
+                            continue;
+                        }
+                        (None, None)
+                    }
                 }
-                None
-            }
-            Err(e) => {
-                tracing::warn!("get_node_status: find_name_by_id failed: {}", e);
-                None
-            }
-        };
+            } else {
+                match state.db.find_name_by_id(group_id, &scope).await {
+                    Ok(Some(n)) => (Some(n), None),
+                    Ok(None) => {
+                        if scope.owner_id().is_some() {
+                            continue;
+                        }
+                        (None, None)
+                    }
+                    Err(e) => {
+                        tracing::warn!("get_node_status: find_name_by_id failed: {}", e);
+                        if scope.owner_id().is_some() {
+                            // v1.3.5 security fix: never fall through to "Group {id}" for non-admins on DB error.
+                            continue;
+                        }
+                        (None, None)
+                    }
+                }
+            };
 
         status["group_id"] = serde_json::json!(group_id);
         status["group_name"] =
             serde_json::json!(group_name.unwrap_or_else(|| format!("Group {}", group_id)));
-        if let Some(order) = sort_orders.get(&group_id) {
+        if let Some(order) = group_sort_order {
             status["group_sort_order"] = serde_json::json!(order);
         }
         // Surface the node identity so the frontend can render multiple nodes
@@ -375,10 +407,18 @@ pub async fn get_node_status(
             _ => serde_json::Value::Null,
         };
 
-        // v0.4.15: ensure public_ipv4 is present (fall back to legacy public_ip
-        // for older nodes) and enrich with GeoIP country from the KVS cache.
-        if status.get("public_ipv4").is_none() {
-            if let Some(ip) = status.get("public_ip").and_then(|v| v.as_str()) {
+        // v1.3.5: treat explicit null or empty public_ipv4 the same as missing so
+        // legacy public_ip fallback and lazy GeoIP loading still run.
+        let has_public_ipv4 = status
+            .get("public_ipv4")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        if !has_public_ipv4 {
+            if let Some(ip) = status
+                .get("public_ip")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
                 status["public_ipv4"] = serde_json::json!(ip);
             }
         }
@@ -387,8 +427,26 @@ pub async fn get_node_status(
                 .get(ip_key)
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
+                .map(str::to_string)
             {
-                if let Some(entry) = crate::api::geoip::read_cache(state.db.as_ref(), ip).await {
+                let cache = match geoip_cache {
+                    Some(ref c) => c,
+                    None => {
+                        let loaded =
+                            match crate::api::geoip::read_all_cached(state.db.as_ref()).await {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        "get_node_status: loading geoip cache failed: {}",
+                                        e
+                                    );
+                                    Default::default()
+                                }
+                            };
+                        geoip_cache.insert(loaded)
+                    }
+                };
+                if let Some(entry) = cache.get(&ip) {
                     let cc_key = format!("{}_country_code", ip_key.replace("public_", ""));
                     let cn_key = format!("{}_country_name", ip_key.replace("public_", ""));
                     status[&cc_key] = serde_json::json!(entry.country_code);
@@ -460,102 +518,25 @@ pub async fn delete_node_status(
         }
     }
 
-    // v0.4.19: before deleting the node_status row, read the current JSON
-    // and collect the public IPs so we can also clean up the corresponding
-    // `geoip:...` cache entries. The geoip cache is per-IP, not per-node —
-    // another node in the same group that happens to share the same public
-    // IP keeps its cache entry. A single-node delete must NOT wipe geoip
-    // caches for sibling nodes.
-    //
-    // We read the JSON BEFORE the delete so deleted_by is unambiguous, and
-    // we deduplicate IPs so the same IP from public_ip / public_ipv4 /
-    // public_ipv6 only triggers one geoip delete.
-    if let Ok(Some(raw)) = state.db.get(&key).await {
-        if let Some(ips) = public_ips_from_status_json(&raw) {
-            for ip in &ips {
-                let geoip_key = format!("geoip:{}", ip);
-                match state.db.delete(&geoip_key).await {
-                    Ok(n) if n > 0 => {
-                        tracing::info!(
-                            "deleted geoip cache {} ({} row(s)) for node status {}",
-                            geoip_key,
-                            n,
-                            key
-                        );
-                    }
-                    Ok(_) => { /* key didn't exist — nothing to do */ }
-                    Err(e) => {
-                        // v0.4.19: a single geoip delete failure must NOT
-                        // abort the node_status delete. Log and continue.
-                        tracing::warn!(
-                            "failed to delete geoip cache {} during node status {} cleanup: {}",
-                            geoip_key,
-                            key,
-                            e
-                        );
-                    }
-                }
-            }
-        }
-    }
-    // JSON parse failure (corrupt / missing): still delete the node_status
-    // row (it's the requested operation), but skip geoip cleanup — the
-    // unstructured blob may reference IPs we can't extract.
-
-    match state.db.delete(&key).await {
+    // v1.3.5: delegate to `service::node_cleanup::remove_node`, which serializes under
+    // `node_traffic_locks`, protects shared sibling-node GeoIP entries, and cleans all KVS keys.
+    match crate::service::node_cleanup::remove_node(
+        &state,
+        group_id,
+        q.node_id.as_deref(),
+        Some(_admin.user_id),
+        "delete_node_status",
+    )
+    .await
+    {
         Ok(0) => Json(ApiResponse {
             code: 404,
             message: "status record not found".into(),
             data: None,
         }),
-        Ok(_) => {
-            tracing::info!("admin deleted node status record {}", key);
-            // The label and traffic quota belong to this machine, which is gone
-            // from the list now. A node that reports again later starts fresh.
-            if let Some(node_key) = key.strip_prefix("node_status:") {
-                if let Err(e) =
-                    crate::service::node_traffic::delete_record(state.db.as_ref(), node_key).await
-                {
-                    tracing::warn!(
-                        "delete_node_status: removing traffic record failed: {}",
-                        e
-                    );
-                }
-                state.node_traffic_locks.remove(node_key).await;
-            }
-            if let Some(nid) = q
-                .node_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|n| !n.is_empty())
-            {
-                if let Err(e) =
-                    crate::service::node_labels::set_label(state.db.as_ref(), group_id, nid, None)
-                        .await
-                {
-                    tracing::warn!("delete_node_status: removing the label failed: {}", e);
-                }
-            }
-            // v1.2.5: audited like every other destructive admin action. The
-            // record is what the panel knows about a machine — removing it is
-            // how a decommissioned node disappears from the list, and "who
-            // made that node vanish" should have an answer.
-            crate::service::audit::record(
-                &state,
-                Some(_admin.user_id),
-                "delete_node_status",
-                "node",
-                q.node_id.as_deref().unwrap_or("").to_string(),
-                &format!(
-                    "分组 {}",
-                    crate::service::audit::group_label(&state, group_id).await
-                ),
-            )
-            .await;
-            Json(ApiResponse::success(()))
-        }
+        Ok(_) => Json(ApiResponse::success(())),
         Err(e) => {
-            tracing::error!("delete_node_status: kvs delete failed: {}", e);
+            tracing::error!("delete_node_status: cleanup failed: {}", e);
             Json(ApiResponse {
                 code: 500,
                 message: "database error".into(),
@@ -797,9 +778,11 @@ pub async fn update_node_traffic(
             let cfg = NotifyConfig::from_json(raw_cfg.as_deref());
             if cfg.any_channel_enabled() && cfg.notify_traffic {
                 if let Some(alert) = record.evaluate_alert(true) {
-                    let next_reset = record
-                        .reset_day
-                        .map(|d| next_reset_date(today_local, d).format("%Y-%m-%d").to_string());
+                    let next_reset = record.reset_day.map(|d| {
+                        next_reset_date(today_local, d)
+                            .format("%Y-%m-%d")
+                            .to_string()
+                    });
                     pending = Some((cfg, record.direction, record.reset_day, next_reset, alert));
                 }
             }
@@ -1214,12 +1197,15 @@ mod upgrade_result_tests {
                 cors_origins: vec![],
                 geoip_enabled: false,
                 geoip_cache_ttl: 604_800,
+                sqlite_synchronous: Default::default(),
+                node_status_retention_days: 30,
             },
             release_cache: ReleaseCache::new(),
             node_connections: NodeConnections::new(),
             diagnose: crate::api::diagnose::DiagnoseRegistry::new(),
             geoip_in_flight: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             node_traffic_locks: crate::service::node_traffic::NodeTrafficLocks::new(),
+            legacy_status_absent: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -1966,12 +1952,15 @@ mod node_traffic_api_tests {
                 cors_origins: vec![],
                 geoip_enabled: false,
                 geoip_cache_ttl: 604_800,
+                sqlite_synchronous: Default::default(),
+                node_status_retention_days: 30,
             },
             release_cache: ReleaseCache::new(),
             node_connections: NodeConnections::new(),
             diagnose: crate::api::diagnose::DiagnoseRegistry::new(),
             geoip_in_flight: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
             node_traffic_locks: crate::service::node_traffic::NodeTrafficLocks::new(),
+            legacy_status_absent: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -2105,7 +2094,10 @@ mod node_traffic_api_tests {
         assert_eq!(nodes_resp.code, 0);
         let rows = nodes_resp.data.unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0]["traffic_quota"]["used_bytes"].as_u64(), Some(82 * GB));
+        assert_eq!(
+            rows[0]["traffic_quota"]["used_bytes"].as_u64(),
+            Some(82 * GB)
+        );
         assert_eq!(rows[0]["traffic_quota"]["status"].as_str(), Some("warning"));
 
         // 7. Reset clears used traffic to 0 while keeping quota & NIC baseline
@@ -2202,5 +2194,445 @@ mod node_traffic_api_tests {
         )
         .await;
         assert_eq!(resp3.code, 400);
+    }
+
+    /// v1.3.5 (P3): verify `get_node_status` batch group & lazy GeoIP enrichment preserves exact
+    /// JSON shape (legacy `public_ip` -> `public_ipv4`, stale GeoIP retained, missing GeoIP omitted
+    /// without `null`, admin orphan fallback `"Group {id}"` without `group_sort_order`).
+    #[tokio::test]
+    async fn get_node_status_batches_groups_and_geoip_preserving_exact_json_fields() {
+        let state = test_state().await;
+        // Node 1 in existing group 7 with legacy `public_ip` only + stale cached GeoIP.
+        state
+            .db
+            .set(
+                "node_status:7:n1",
+                r#"{"public_ip":"8.8.8.8","last_seen":"2026-10-15T12:00:00Z"}"#,
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .set(
+                "geoip:8.8.8.8",
+                r#"{"country_code":"US","country_name":"United States","cached_at":1}"#,
+            )
+            .await
+            .unwrap();
+        // Node 2 in deleted/orphan group 99 with uncached IP 1.1.1.1.
+        state
+            .db
+            .set(
+                "node_status:99:n2",
+                r#"{"node_id":"n2","public_ipv4":"1.1.1.1","last_seen":"2026-10-15T12:00:00Z"}"#,
+            )
+            .await
+            .unwrap();
+
+        let Json(admin_resp) = get_node_status(
+            AuthUser {
+                user_id: 1,
+                admin: true,
+            },
+            State(state.clone()),
+        )
+        .await;
+        let rows = admin_resp.data.unwrap();
+        assert_eq!(rows.len(), 2);
+        let r7 = rows.iter().find(|r| r["group_id"] == 7).unwrap();
+        assert_eq!(r7["group_name"], "JP-Relay");
+        assert!(r7.get("group_sort_order").is_some());
+        assert_eq!(r7["public_ipv4"], "8.8.8.8");
+        assert_eq!(r7["ipv4_country_code"], "US");
+        assert_eq!(r7["ipv4_country_name"], "United States");
+
+        let r99 = rows.iter().find(|r| r["group_id"] == 99).unwrap();
+        assert_eq!(r99["group_name"], "Group 99");
+        assert!(
+            r99.get("group_sort_order").is_none(),
+            "orphan group must not carry group_sort_order"
+        );
+        assert!(
+            r99.get("ipv4_country_code").is_none(),
+            "uncached IP must omit ipv4_country_code rather than writing null"
+        );
+
+        // Non-admin user 2 owns neither group -> sees 0 rows.
+        let Json(user_resp) = get_node_status(
+            AuthUser {
+                user_id: 2,
+                admin: false,
+            },
+            State(state),
+        )
+        .await;
+        assert!(user_resp.data.unwrap().is_empty());
+    }
+
+    /// v1.3.5: explicit `public_ipv4: null` or `public_ipv4: ""` must still fall back to
+    /// legacy `public_ip` so GeoIP enrichment runs instead of being skipped.
+    #[tokio::test]
+    async fn get_node_status_falls_back_to_public_ip_when_public_ipv4_is_null_or_empty() {
+        let state = test_state().await;
+        state
+            .db
+            .set(
+                "node_status:7:null_v4",
+                r#"{"node_id":"null_v4","public_ipv4":null,"public_ip":"8.8.8.8","last_seen":"2026-10-15T12:00:00Z"}"#,
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .set(
+                "node_status:7:empty_v4",
+                r#"{"node_id":"empty_v4","public_ipv4":"","public_ip":"8.8.8.8","last_seen":"2026-10-15T12:00:00Z"}"#,
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .set(
+                "geoip:8.8.8.8",
+                r#"{"country_code":"US","country_name":"United States","cached_at":1}"#,
+            )
+            .await
+            .unwrap();
+
+        let Json(resp) = get_node_status(
+            AuthUser {
+                user_id: 1,
+                admin: true,
+            },
+            State(state),
+        )
+        .await;
+        let rows = resp.data.unwrap();
+        assert_eq!(rows.len(), 2);
+        for nid in ["null_v4", "empty_v4"] {
+            let row = rows
+                .iter()
+                .find(|r| r["node_id"] == nid)
+                .expect("expected status row");
+            assert_eq!(row["public_ipv4"], "8.8.8.8");
+            assert_eq!(row["ipv4_country_code"], "US");
+            assert_eq!(row["ipv4_country_name"], "United States");
+        }
+    }
+
+    /// v1.3.5 (P3): fault-injection test verifying `get_node_status` falls back to `find_name_by_id`
+    /// when `list_groups` fails, AND never leaks rows to non-admins even when `find_name_by_id` also errors.
+    #[tokio::test]
+    async fn get_node_status_falls_back_when_list_groups_fails_and_never_leaks_to_non_admin() {
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        // Omit `sort_order` on `device_groups` so `list_groups` returns `Err(no such column: sort_order)`
+        // while `find_name_by_id` (`SELECT name FROM device_groups WHERE id = ? AND uid = ?`) succeeds!
+        sqlx::query("CREATE TABLE kvs (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE device_groups (id INTEGER PRIMARY KEY, name TEXT NOT NULL, uid INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO device_groups (id, name, uid) VALUES (1, 'AdminGroup', 1), (2, 'AliceGroup', 2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let state = AppState {
+            db: Arc::new(SqliteRepository::new(pool.clone())),
+            config: Config {
+                database_path: "sqlite::memory:".into(),
+                listen: "127.0.0.1:0".into(),
+                key: "test-key".into(),
+                jwt_secret: "test-secret".into(),
+                public_dir: "public".into(),
+                public_panel_url: String::new(),
+                cors_origins: vec![],
+                geoip_enabled: false,
+                geoip_cache_ttl: 604_800,
+                sqlite_synchronous: Default::default(),
+                node_status_retention_days: 30,
+            },
+            release_cache: ReleaseCache::new(),
+            node_connections: NodeConnections::new(),
+            diagnose: crate::api::diagnose::DiagnoseRegistry::new(),
+            geoip_in_flight: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+            node_traffic_locks: crate::service::node_traffic::NodeTrafficLocks::new(),
+            legacy_status_absent: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        };
+        state
+            .db
+            .set(
+                "node_status:1:n1",
+                r#"{"node_id":"n1","public_ipv4":"1.1.1.1"}"#,
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .set(
+                "node_status:2:n2",
+                r#"{"node_id":"n2","public_ipv4":"2.2.2.2"}"#,
+            )
+            .await
+            .unwrap();
+
+        // 1. `list_groups` errors -> fallback `find_name_by_id` returns ONLY AliceGroup (group 2) to Alice!
+        let Json(alice_ok) = get_node_status(
+            AuthUser {
+                user_id: 2,
+                admin: false,
+            },
+            State(state.clone()),
+        )
+        .await;
+        let alice_rows = alice_ok.data.unwrap();
+        assert_eq!(alice_rows.len(), 1);
+        assert_eq!(alice_rows[0]["group_id"], 2);
+        assert_eq!(alice_rows[0]["group_name"], "AliceGroup");
+
+        // 2. Drop `device_groups` so BOTH `list_groups` AND `find_name_by_id` return `Err`!
+        sqlx::query("DROP TABLE device_groups")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let Json(alice_err) = get_node_status(
+            AuthUser {
+                user_id: 2,
+                admin: false,
+            },
+            State(state.clone()),
+        )
+        .await;
+        assert!(
+            alice_err.data.unwrap().is_empty(),
+            "non-admin must never see foreign nodes when find_name_by_id errors"
+        );
+
+        let Json(admin_err) = get_node_status(
+            AuthUser {
+                user_id: 1,
+                admin: true,
+            },
+            State(state),
+        )
+        .await;
+        assert_eq!(admin_err.data.unwrap().len(), 2);
+    }
+
+    /// v1.3.5 (P5): deleting a node preserves shared NAT/reinstall GeoIP cache entries still
+    /// referenced by sibling nodes, removes unshared GeoIP/traffic/label rows, and writes no audit on 404.
+    #[tokio::test]
+    async fn delete_node_status_retains_shared_geoip_for_siblings_and_skips_audit_on_404() {
+        let state = test_state().await;
+        state
+            .db
+            .set(
+                "node_status:7:nA",
+                r#"{"node_id":"nA","public_ipv4":"1.2.3.4","public_ipv6":"2001::a"}"#,
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .set(
+                "node_status:7:nB",
+                r#"{"node_id":"nB","public_ipv4":"1.2.3.4","public_ipv6":"2001::b"}"#,
+            )
+            .await
+            .unwrap();
+        for (k, v) in [
+            ("geoip:1.2.3.4", r#"{"country_code":"JP","cached_at":100}"#),
+            ("geoip:2001::a", r#"{"country_code":"JP","cached_at":100}"#),
+            ("geoip:2001::b", r#"{"country_code":"JP","cached_at":100}"#),
+            ("node_label:7:nA", "Tokyo-A"),
+            ("node_traffic:7:nA", r#"{"total_bytes":100}"#),
+        ] {
+            state.db.set(k, v).await.unwrap();
+        }
+
+        let Json(not_found) = delete_node_status(
+            AdminOnly { user_id: 1 },
+            State(state.clone()),
+            axum::extract::Path((7,)),
+            axum::extract::Query(DeleteStatusQuery {
+                node_id: Some("ghost".into()),
+            }),
+        )
+        .await;
+        assert_eq!(not_found.code, 404);
+        assert_eq!(
+            state
+                .db
+                .count_audit_log(Some("delete_node_status"))
+                .await
+                .unwrap(),
+            0
+        );
+
+        let Json(ok) = delete_node_status(
+            AdminOnly { user_id: 1 },
+            State(state.clone()),
+            axum::extract::Path((7,)),
+            axum::extract::Query(DeleteStatusQuery {
+                node_id: Some("nA".into()),
+            }),
+        )
+        .await;
+        assert_eq!(ok.code, 0);
+        assert!(state.db.get("node_status:7:nA").await.unwrap().is_none());
+        assert!(state.db.get("node_label:7:nA").await.unwrap().is_none());
+        assert!(state.db.get("node_traffic:7:nA").await.unwrap().is_none());
+        assert!(state.db.get("geoip:2001::a").await.unwrap().is_none());
+        assert!(
+            state.db.get("geoip:1.2.3.4").await.unwrap().is_some(),
+            "shared NAT/reinstall IP geoip cache must remain for online sibling nB"
+        );
+        assert!(state.db.get("geoip:2001::b").await.unwrap().is_some());
+        assert_eq!(
+            state
+                .db
+                .count_audit_log(Some("delete_node_status"))
+                .await
+                .unwrap(),
+            1
+        );
+    }
+
+    /// v1.3.5 (P5): verify `history_prune::prune_stale_nodes_and_geoip` honors retention days,
+    /// skips WS-connected and corrupt-JSON nodes, disables node pruning when `retention_days == 0`,
+    /// and cleans up only unreferenced + TTL-expired `geoip:*` entries.
+    #[tokio::test]
+    async fn prune_stale_nodes_and_geoip_respects_retention_ws_liveness_corrupt_json_and_orphan_ttl(
+    ) {
+        let mut state = test_state().await;
+        state.config.geoip_cache_ttl = 3600;
+        let now = chrono::Utc::now();
+        let old_ts = (now - chrono::Duration::days(45)).to_rfc3339();
+        let fresh_ts = (now - chrono::Duration::days(5)).to_rfc3339();
+
+        state
+            .db
+            .set(
+                "node_status:7:stale",
+                &serde_json::json!({"node_id":"stale","last_seen":old_ts,"public_ipv4":"198.51.100.1"}).to_string(),
+            )
+            .await
+            .unwrap();
+        state.db.set("node_label:7:stale", "OldBox").await.unwrap();
+        state
+            .db
+            .set("node_traffic:7:stale", r#"{"total_bytes":500}"#)
+            .await
+            .unwrap();
+
+        state
+            .db
+            .set(
+                "node_status:7:ws_alive",
+                &serde_json::json!({"node_id":"ws_alive","last_seen":old_ts,"public_ipv4":"198.51.100.2"}).to_string(),
+            )
+            .await
+            .unwrap();
+        let (_conn_id, _ws_rx) = state
+            .node_connections
+            .register(7, Some("ws_alive".into()))
+            .await;
+
+        state
+            .db
+            .set(
+                "node_status:7:fresh",
+                &serde_json::json!({"node_id":"fresh","last_seen":fresh_ts,"public_ipv4":"198.51.100.3"}).to_string(),
+            )
+            .await
+            .unwrap();
+
+        state
+            .db
+            .set(
+                "node_status:7:corrupt",
+                r#"{"node_id":"corrupt","last_seen":"not-a-date"}"#,
+            )
+            .await
+            .unwrap();
+
+        let expired_at = now.timestamp() - 7200;
+        let fresh_at = now.timestamp() - 60;
+        state
+            .db
+            .set(
+                "geoip:198.51.100.3",
+                &serde_json::json!({"country_code":"JP","cached_at":expired_at}).to_string(),
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .set(
+                "geoip:203.0.113.99",
+                &serde_json::json!({"country_code":"US","cached_at":fresh_at}).to_string(),
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .set(
+                "geoip:203.0.113.200",
+                &serde_json::json!({"country_code":"DE","cached_at":expired_at}).to_string(),
+            )
+            .await
+            .unwrap();
+
+        state.config.node_status_retention_days = 0;
+        crate::service::history_prune::prune_stale_nodes_and_geoip(&state).await;
+        assert!(state.db.get("node_status:7:stale").await.unwrap().is_some());
+        assert!(state.db.get("geoip:203.0.113.200").await.unwrap().is_none());
+        assert!(state.db.get("geoip:203.0.113.99").await.unwrap().is_some());
+        assert!(state.db.get("geoip:198.51.100.3").await.unwrap().is_some());
+
+        state.config.node_status_retention_days = 30;
+        crate::service::history_prune::prune_stale_nodes_and_geoip(&state).await;
+
+        assert!(state.db.get("node_status:7:stale").await.unwrap().is_none());
+        assert!(state.db.get("node_label:7:stale").await.unwrap().is_none());
+        assert!(state
+            .db
+            .get("node_traffic:7:stale")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(state
+            .db
+            .get("node_status:7:ws_alive")
+            .await
+            .unwrap()
+            .is_some());
+        assert!(state.db.get("node_status:7:fresh").await.unwrap().is_some());
+        assert!(state
+            .db
+            .get("node_status:7:corrupt")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            state
+                .db
+                .count_audit_log(Some("prune_stale_node"))
+                .await
+                .unwrap(),
+            1
+        );
     }
 }

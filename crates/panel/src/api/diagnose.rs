@@ -635,9 +635,11 @@ pub(crate) async fn group_node_statuses(
     group_id: i64,
     group_name: String,
 ) -> Result<Vec<NodeStatusRow>, crate::db::error::DbError> {
-    let rows = state.db.scan_prefix("node_status:").await?;
-    let prefix = format!("node_status:{}:", group_id);
     let legacy_key = format!("node_status:{}", group_id);
+    let prefix = format!("{}:", legacy_key);
+    // v1.3.5: narrow prefix scan to `node_status:{group_id}` instead of scanning every group;
+    // exact/colon matching below still excludes `node_status:10*` when querying `group_id == 1`.
+    let rows = state.db.scan_prefix(&legacy_key).await?;
     let mut out: Vec<NodeStatusRow> = Vec::new();
     for (key, value) in &rows {
         // Match either the per-node key (node_status:{gid}:{nid}) or the legacy
@@ -998,5 +1000,73 @@ mod tests {
             }
             other => panic!("got {other:?}"),
         }
+    }
+
+    /// v1.3.5: verify narrowed `group_node_statuses` prefix scan (`node_status:{group_id}`)
+    /// includes both legacy `node_status:1` and per-node `node_status:1:n1` while excluding
+    /// `node_status:10` and `node_status:10:n2`.
+    #[tokio::test]
+    async fn group_node_statuses_narrows_scan_without_leaking_prefix_sibling_groups() {
+        use crate::api::system::ReleaseCache;
+        use crate::api::ws::NodeConnections;
+        use crate::config::Config;
+        use crate::db::schema::SCHEMA_SQL;
+        use crate::db::sqlite_repo::SqliteRepository;
+        use sqlx::sqlite::SqlitePoolOptions;
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(SCHEMA_SQL).execute(&pool).await.unwrap();
+        let state = AppState {
+            db: Arc::new(SqliteRepository::new(pool)),
+            config: Config {
+                database_path: "sqlite::memory:".into(),
+                listen: "127.0.0.1:0".into(),
+                key: "test-key".into(),
+                jwt_secret: "test-secret".into(),
+                public_dir: "public".into(),
+                public_panel_url: String::new(),
+                cors_origins: vec![],
+                geoip_enabled: false,
+                geoip_cache_ttl: 604_800,
+                sqlite_synchronous: Default::default(),
+                node_status_retention_days: 30,
+            },
+            release_cache: ReleaseCache::new(),
+            node_connections: NodeConnections::new(),
+            diagnose: DiagnoseRegistry::new(),
+            geoip_in_flight: Arc::new(tokio::sync::Mutex::new(std::collections::HashSet::new())),
+            node_traffic_locks: crate::service::node_traffic::NodeTrafficLocks::new(),
+            legacy_status_absent: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+        };
+
+        for (k, v) in [
+            ("node_status:1", r#"{"public_ip":"1.1.1.1"}"#),
+            (
+                "node_status:1:n1",
+                r#"{"node_id":"n1","public_ip":"1.1.1.2"}"#,
+            ),
+            ("node_status:10", r#"{"public_ip":"10.0.0.1"}"#),
+            (
+                "node_status:10:n2",
+                r#"{"node_id":"n2","public_ip":"10.0.0.2"}"#,
+            ),
+            (
+                "node_status:2:n3",
+                r#"{"node_id":"n3","public_ip":"2.2.2.2"}"#,
+            ),
+        ] {
+            state.db.set(k, v).await.unwrap();
+        }
+
+        let rows = group_node_statuses(&state, 1, "GroupOne".into())
+            .await
+            .unwrap();
+        let mut ids: Vec<String> = rows.into_iter().map(|r| r.node_id).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["__legacy__".to_string(), "n1".to_string()]);
     }
 }

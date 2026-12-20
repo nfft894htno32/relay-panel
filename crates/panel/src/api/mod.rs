@@ -32,6 +32,9 @@ pub struct AppState {
     pub diagnose: diagnose::DiagnoseRegistry,
     pub geoip_in_flight: Arc<tokio::sync::Mutex<std::collections::HashSet<String>>>,
     pub node_traffic_locks: crate::service::node_traffic::NodeTrafficLocks,
+    /// v1.3.5: Group IDs confirmed to have no legacy `node_status:{group_id}` KVS entry,
+    /// avoiding a pointless `SELECT` on every upgraded node's 10s heartbeat.
+    pub legacy_status_absent: Arc<std::sync::Mutex<std::collections::HashSet<i64>>>,
 }
 
 pub fn routes() -> Router<AppState> {

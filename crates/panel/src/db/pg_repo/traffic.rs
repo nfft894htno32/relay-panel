@@ -16,6 +16,60 @@ use relay_shared::protocol::TrafficEntry;
 // batch (see below).
 #[async_trait]
 impl TrafficRepository for PgRepository {
+    async fn apply_status_report(&self, writes: &StatusReportWrites<'_>) -> Result<(), DbError> {
+        // v1.3.5: single PostgreSQL transaction atomically persisting `node_status:*`,
+        // optional `node_traffic:*`, and optional `node_metrics_history`.
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO kvs (key, value) VALUES ($1, $2) \
+             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        )
+        .bind(writes.status_key)
+        .bind(writes.status_json)
+        .execute(&mut *tx)
+        .await?;
+        if let Some((traffic_key, traffic_json)) = writes.traffic_record {
+            sqlx::query(
+                "INSERT INTO kvs (key, value) VALUES ($1, $2) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            )
+            .bind(traffic_key)
+            .bind(traffic_json)
+            .execute(&mut *tx)
+            .await?;
+        }
+        if let Some(m) = writes.metrics {
+            sqlx::query(
+                "INSERT INTO node_metrics_history \
+                     (node_id, group_id, hour_ts, samples, cpu_sum, cpu_max, \
+                      mem_sum, mem_max, conn_sum, conn_max) \
+                 VALUES ($1, $2, $3, 1, $4, $5, $6, $7, $8, $9) \
+                 ON CONFLICT (node_id, hour_ts) DO UPDATE SET \
+                     group_id = EXCLUDED.group_id, \
+                     samples  = node_metrics_history.samples + 1, \
+                     cpu_sum  = node_metrics_history.cpu_sum + EXCLUDED.cpu_sum, \
+                     cpu_max  = GREATEST(node_metrics_history.cpu_max, EXCLUDED.cpu_max), \
+                     mem_sum  = node_metrics_history.mem_sum + EXCLUDED.mem_sum, \
+                     mem_max  = GREATEST(node_metrics_history.mem_max, EXCLUDED.mem_max), \
+                     conn_sum = node_metrics_history.conn_sum + EXCLUDED.conn_sum, \
+                     conn_max = GREATEST(node_metrics_history.conn_max, EXCLUDED.conn_max)",
+            )
+            .bind(&m.node_id)
+            .bind(m.group_id)
+            .bind(&m.hour_ts)
+            .bind(m.cpu)
+            .bind(m.cpu)
+            .bind(m.mem)
+            .bind(m.mem)
+            .bind(m.connections)
+            .bind(m.connections)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     async fn apply_traffic_batch_with_id(
         &self,
         group_id: i64,
@@ -68,8 +122,10 @@ impl TrafficRepository for PgRepository {
         // ── Pass 1: validate u64→i64 per entry + aggregate duplicate rule_ids
         // into one per-rule delta (so the cumulative overflow check sees the
         // true batch total, not a per-row slice). ──
-        let mut rule_delta: std::collections::HashMap<i64, (u64, u64)> =
-            std::collections::HashMap::new();
+        // v1.3.5: BTreeMap orders rules strictly by ascending `rule_id` to eliminate PG 40P01
+        // row-lock deadlocks when two concurrent traffic reports touch overlapping rules/users.
+        let mut rule_delta: std::collections::BTreeMap<i64, (u64, u64)> =
+            std::collections::BTreeMap::new();
         for entry in entries {
             if entry.upload > i64::MAX as u64 || entry.download > i64::MAX as u64 {
                 let _ = tx.rollback().await;
@@ -101,7 +157,8 @@ impl TrafficRepository for PgRepository {
             billed_delta: i64,
         }
         let mut resolved: Vec<Resolved> = Vec::with_capacity(rule_delta.len());
-        let mut user_delta: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        let mut user_delta: std::collections::BTreeMap<i64, i64> =
+            std::collections::BTreeMap::new();
         for (rule_id, (dup, ddown)) in &rule_delta {
             let rule_delta_sum = match dup.checked_add(*ddown) {
                 Some(v) if v <= i64::MAX as u64 => v as i64,
@@ -175,12 +232,7 @@ impl TrafficRepository for PgRepository {
             .bind(r.rule_id)
             .execute(&mut *tx)
             .await?;
-            sqlx::query("UPDATE users SET traffic_used = traffic_used + $1 WHERE id = $2")
-                .bind(r.billed_delta)
-                .bind(r.uid)
-                .execute(&mut *tx)
-                .await?;
-            // v1.2.0: same billed_delta as the user charge above, in the same
+            // v1.2.0: same billed_delta as the user charge below, in the same
             // tx — the history chart can never disagree with the quota.
             sqlx::query(
                 "INSERT INTO traffic_history \
@@ -204,6 +256,16 @@ impl TrafficRepository for PgRepository {
             .bind(r.billed_delta)
             .execute(&mut *tx)
             .await?;
+        }
+
+        // v1.3.5: coalesce per-owner charges into 1 `UPDATE users` per distinct `uid` in ascending
+        // `uid` order, avoiding MVCC tuple churn and cross-table lock-order inversions.
+        for (&uid, &billed_delta) in &user_delta {
+            sqlx::query("UPDATE users SET traffic_used = traffic_used + $1 WHERE id = $2")
+                .bind(billed_delta)
+                .bind(uid)
+                .execute(&mut *tx)
+                .await?;
         }
 
         tx.commit().await?;

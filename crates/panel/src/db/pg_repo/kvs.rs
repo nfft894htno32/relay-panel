@@ -39,12 +39,18 @@ impl KvsRepository for PgRepository {
     }
 
     async fn scan_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>, DbError> {
-        // LIKE with the same '%' wildcard as SQLite. PG's LIKE is case-
-        // sensitive by default (matching SQLite's behavior for ASCII), so the
-        // node_status: prefix matches the same set of keys on both backends.
-        let pattern = format!("{}%", prefix);
+        // v1.3.5: empty prefix reads directly; non-empty escapes `\`, `%`, `_` so literal `_`
+        // (such as `node_status`) is never treated as a single-char wildcard and hits
+        // `idx_kvs_key_pattern` (`text_pattern_ops`).
+        if prefix.is_empty() {
+            let rows: Vec<(String, String)> = sqlx::query_as("SELECT key, value FROM kvs")
+                .fetch_all(&self.pool)
+                .await?;
+            return Ok(rows);
+        }
+        let pattern = crate::db::repo::like_prefix_pattern(prefix);
         let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT key, value FROM kvs WHERE key LIKE $1")
+            sqlx::query_as("SELECT key, value FROM kvs WHERE key LIKE $1 ESCAPE '\\'")
                 .bind(&pattern)
                 .fetch_all(&self.pool)
                 .await?;

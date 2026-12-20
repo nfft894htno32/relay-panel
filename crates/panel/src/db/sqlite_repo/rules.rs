@@ -13,7 +13,7 @@ const RULE_COLS: &str =
      proxy_protocol_accept, proxy_protocol_trusted, config, traffic_used, status, created_at";
 
 async fn check_port_conflict_sqlite(
-    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    tx: &mut sqlx::SqliteConnection,
     exclude_rule_id: Option<i64>,
     device_group_in: i64,
     listen_port: i32,
@@ -34,7 +34,7 @@ async fn check_port_conflict_sqlite(
         .bind(device_group_in)
         .bind(listen_port)
         .bind(exclude_id)
-        .fetch_optional(&mut **tx)
+        .fetch_optional(&mut *tx)
         .await?;
         if udp_conflict.is_some() {
             return Err(DbError::PortConflict);
@@ -53,7 +53,7 @@ async fn check_port_conflict_sqlite(
                 .bind(device_group_in)
                 .bind(listen_port)
                 .bind(exclude_id)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *tx)
                 .await?
             }
             Some(sni_val) => {
@@ -68,7 +68,7 @@ async fn check_port_conflict_sqlite(
                 .bind(listen_port)
                 .bind(exclude_id)
                 .bind(sni_val)
-                .fetch_optional(&mut **tx)
+                .fetch_optional(&mut *tx)
                 .await?
             }
         };
@@ -113,15 +113,21 @@ async fn batch_load_targets_sqlite(
 impl RuleRepository for SqliteRepository {
     async fn list_rules(&self, scope: &ResourceScope) -> Result<Vec<ForwardRule>, DbError> {
         let mut rules: Vec<ForwardRule> = match scope.owner_id() {
-            None => sqlx::query_as(&format!("SELECT {RULE_COLS} FROM forward_rules ORDER BY id"))
+            None => {
+                sqlx::query_as(&format!(
+                    "SELECT {RULE_COLS} FROM forward_rules ORDER BY id"
+                ))
                 .fetch_all(&self.pool)
-                .await?,
-            Some(uid) => sqlx::query_as(&format!(
-                "SELECT {RULE_COLS} FROM forward_rules WHERE uid = ? ORDER BY id"
-            ))
-            .bind(uid)
-            .fetch_all(&self.pool)
-            .await?,
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(&format!(
+                    "SELECT {RULE_COLS} FROM forward_rules WHERE uid = ? ORDER BY id"
+                ))
+                .bind(uid)
+                .fetch_all(&self.pool)
+                .await?
+            }
         };
         let rule_ids: Vec<i64> = rules.iter().map(|r| r.id).collect();
         let targets = batch_load_targets_sqlite(&self.pool, &rule_ids, false).await?;
@@ -143,19 +149,23 @@ impl RuleRepository for SqliteRepository {
         scope: &ResourceScope,
     ) -> Result<Option<ForwardRule>, DbError> {
         let rule: Option<ForwardRule> = match scope.owner_id() {
-            None => sqlx::query_as(&format!(
-                "SELECT {RULE_COLS} FROM forward_rules WHERE id = ?"
-            ))
-            .bind(rule_id)
-            .fetch_optional(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query_as(&format!(
-                "SELECT {RULE_COLS} FROM forward_rules WHERE id = ? AND uid = ?"
-            ))
-            .bind(rule_id)
-            .bind(uid)
-            .fetch_optional(&self.pool)
-            .await?,
+            None => {
+                sqlx::query_as(&format!(
+                    "SELECT {RULE_COLS} FROM forward_rules WHERE id = ?"
+                ))
+                .bind(rule_id)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(&format!(
+                    "SELECT {RULE_COLS} FROM forward_rules WHERE id = ? AND uid = ?"
+                ))
+                .bind(rule_id)
+                .bind(uid)
+                .fetch_optional(&self.pool)
+                .await?
+            }
         };
         let Some(mut rule) = rule else {
             return Ok(None);
@@ -175,25 +185,29 @@ impl RuleRepository for SqliteRepository {
         scope: &ResourceScope,
     ) -> Result<Vec<ForwardRuleTarget>, DbError> {
         let targets: Vec<ForwardRuleTarget> = match scope.owner_id() {
-            None => sqlx::query_as(
-                "SELECT t.* FROM forward_rule_targets t \
+            None => {
+                sqlx::query_as(
+                    "SELECT t.* FROM forward_rule_targets t \
                  JOIN forward_rules r ON r.id = t.rule_id \
                  WHERE t.rule_id = ? \
                  ORDER BY t.position, t.id",
-            )
-            .bind(rule_id)
-            .fetch_all(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query_as(
-                "SELECT t.* FROM forward_rule_targets t \
+                )
+                .bind(rule_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(
+                    "SELECT t.* FROM forward_rule_targets t \
                  JOIN forward_rules r ON r.id = t.rule_id \
                  WHERE t.rule_id = ? AND r.uid = ? \
                  ORDER BY t.position, t.id",
-            )
-            .bind(rule_id)
-            .bind(uid)
-            .fetch_all(&self.pool)
-            .await?,
+                )
+                .bind(rule_id)
+                .bind(uid)
+                .fetch_all(&self.pool)
+                .await?
+            }
         };
         Ok(targets)
     }
@@ -204,25 +218,29 @@ impl RuleRepository for SqliteRepository {
         scope: &ResourceScope,
     ) -> Result<Vec<ForwardRuleTarget>, DbError> {
         let targets: Vec<ForwardRuleTarget> = match scope.owner_id() {
-            None => sqlx::query_as(
-                "SELECT t.* FROM forward_rule_targets t \
+            None => {
+                sqlx::query_as(
+                    "SELECT t.* FROM forward_rule_targets t \
                  JOIN forward_rules r ON r.id = t.rule_id \
                  WHERE t.rule_id = ? AND t.enabled = 1 \
                  ORDER BY t.position, t.id",
-            )
-            .bind(rule_id)
-            .fetch_all(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query_as(
-                "SELECT t.* FROM forward_rule_targets t \
+                )
+                .bind(rule_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(
+                    "SELECT t.* FROM forward_rule_targets t \
                  JOIN forward_rules r ON r.id = t.rule_id \
                  WHERE t.rule_id = ? AND r.uid = ? AND t.enabled = 1 \
                  ORDER BY t.position, t.id",
-            )
-            .bind(rule_id)
-            .bind(uid)
-            .fetch_all(&self.pool)
-            .await?,
+                )
+                .bind(rule_id)
+                .bind(uid)
+                .fetch_all(&self.pool)
+                .await?
+            }
         };
         Ok(targets)
     }
@@ -242,15 +260,19 @@ impl RuleRepository for SqliteRepository {
     ) -> Result<(), DbError> {
         let mut tx = self.begin_write().await?;
         let exists: Option<(i64,)> = match scope.owner_id() {
-            None => sqlx::query_as("SELECT id FROM forward_rules WHERE id = ?")
-                .bind(rule_id)
-                .fetch_optional(&mut *tx)
-                .await?,
-            Some(uid) => sqlx::query_as("SELECT id FROM forward_rules WHERE id = ? AND uid = ?")
-                .bind(rule_id)
-                .bind(uid)
-                .fetch_optional(&mut *tx)
-                .await?,
+            None => {
+                sqlx::query_as("SELECT id FROM forward_rules WHERE id = ?")
+                    .bind(rule_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
+            Some(uid) => {
+                sqlx::query_as("SELECT id FROM forward_rules WHERE id = ? AND uid = ?")
+                    .bind(rule_id)
+                    .bind(uid)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
         };
         if exists.is_none() {
             return Err(DbError::NotFound);
@@ -295,23 +317,24 @@ impl RuleRepository for SqliteRepository {
         scope: &ResourceScope,
         strategy: &str,
     ) -> Result<u64, DbError> {
-        let result = match scope.owner_id() {
-            None => sqlx::query(
-                "UPDATE forward_rules SET load_balance_strategy = ? WHERE id = ?",
-            )
-            .bind(strategy)
-            .bind(rule_id)
-            .execute(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query(
-                "UPDATE forward_rules SET load_balance_strategy = ? WHERE id = ? AND uid = ?",
-            )
-            .bind(strategy)
-            .bind(rule_id)
-            .bind(uid)
-            .execute(&self.pool)
-            .await?,
-        };
+        let result =
+            match scope.owner_id() {
+                None => {
+                    sqlx::query("UPDATE forward_rules SET load_balance_strategy = ? WHERE id = ?")
+                        .bind(strategy)
+                        .bind(rule_id)
+                        .execute(&self.pool)
+                        .await?
+                }
+                Some(uid) => sqlx::query(
+                    "UPDATE forward_rules SET load_balance_strategy = ? WHERE id = ? AND uid = ?",
+                )
+                .bind(strategy)
+                .bind(rule_id)
+                .bind(uid)
+                .execute(&self.pool)
+                .await?,
+            };
         Ok(result.rows_affected())
     }
 
@@ -323,27 +346,31 @@ impl RuleRepository for SqliteRepository {
         download_limit_mbps: i32,
     ) -> Result<u64, DbError> {
         let result = match scope.owner_id() {
-            None => sqlx::query(
-                "UPDATE forward_rules \
+            None => {
+                sqlx::query(
+                    "UPDATE forward_rules \
                  SET upload_limit_mbps = ?, download_limit_mbps = ? \
                  WHERE id = ?",
-            )
-            .bind(upload_limit_mbps)
-            .bind(download_limit_mbps)
-            .bind(rule_id)
-            .execute(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query(
-                "UPDATE forward_rules \
+                )
+                .bind(upload_limit_mbps)
+                .bind(download_limit_mbps)
+                .bind(rule_id)
+                .execute(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query(
+                    "UPDATE forward_rules \
                  SET upload_limit_mbps = ?, download_limit_mbps = ? \
                  WHERE id = ? AND uid = ?",
-            )
-            .bind(upload_limit_mbps)
-            .bind(download_limit_mbps)
-            .bind(rule_id)
-            .bind(uid)
-            .execute(&self.pool)
-            .await?,
+                )
+                .bind(upload_limit_mbps)
+                .bind(download_limit_mbps)
+                .bind(rule_id)
+                .bind(uid)
+                .execute(&self.pool)
+                .await?
+            }
         };
         Ok(result.rows_affected())
     }
@@ -356,27 +383,31 @@ impl RuleRepository for SqliteRepository {
         auto_restart_minutes: i32,
     ) -> Result<u64, DbError> {
         let result = match scope.owner_id() {
-            None => sqlx::query(
-                "UPDATE forward_rules \
+            None => {
+                sqlx::query(
+                    "UPDATE forward_rules \
                  SET max_connections = ?, auto_restart_minutes = ? \
                  WHERE id = ?",
-            )
-            .bind(max_connections)
-            .bind(auto_restart_minutes)
-            .bind(rule_id)
-            .execute(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query(
-                "UPDATE forward_rules \
+                )
+                .bind(max_connections)
+                .bind(auto_restart_minutes)
+                .bind(rule_id)
+                .execute(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query(
+                    "UPDATE forward_rules \
                  SET max_connections = ?, auto_restart_minutes = ? \
                  WHERE id = ? AND uid = ?",
-            )
-            .bind(max_connections)
-            .bind(auto_restart_minutes)
-            .bind(rule_id)
-            .bind(uid)
-            .execute(&self.pool)
-            .await?,
+                )
+                .bind(max_connections)
+                .bind(auto_restart_minutes)
+                .bind(rule_id)
+                .bind(uid)
+                .execute(&self.pool)
+                .await?
+            }
         };
         Ok(result.rows_affected())
     }
@@ -447,15 +478,8 @@ impl RuleRepository for SqliteRepository {
     ) -> Result<i64, DbError> {
         let mut tx = self.begin_write().await?;
 
-        check_port_conflict_sqlite(
-            &mut tx,
-            None,
-            device_group_in,
-            listen_port,
-            protocol,
-            sni,
-        )
-        .await?;
+        check_port_conflict_sqlite(&mut tx, None, device_group_in, listen_port, protocol, sni)
+            .await?;
 
         let (rule_id,): (i64,) = sqlx::query_as(
             "INSERT INTO forward_rules \
@@ -523,17 +547,21 @@ impl RuleRepository for SqliteRepository {
         scope: &ResourceScope,
     ) -> Result<Option<Option<i64>>, DbError> {
         let row: Option<(Option<i64>,)> = match scope.owner_id() {
-            None => sqlx::query_as("SELECT device_group_out FROM forward_rules WHERE id = ?")
+            None => {
+                sqlx::query_as("SELECT device_group_out FROM forward_rules WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(
+                    "SELECT device_group_out FROM forward_rules WHERE id = ? AND uid = ?",
+                )
                 .bind(id)
+                .bind(uid)
                 .fetch_optional(&self.pool)
-                .await?,
-            Some(uid) => sqlx::query_as(
-                "SELECT device_group_out FROM forward_rules WHERE id = ? AND uid = ?",
-            )
-            .bind(id)
-            .bind(uid)
-            .fetch_optional(&self.pool)
-            .await?,
+                .await?
+            }
         };
         Ok(row.map(|(g,)| g))
     }
@@ -547,21 +575,25 @@ impl RuleRepository for SqliteRepository {
         let mut tx = self.begin_write().await?;
 
         let current: Option<(i32, String, Option<String>, i64)> = match scope.owner_id() {
-            None => sqlx::query_as(
-                "SELECT listen_port, protocol, NULLIF(sni, '') AS sni, device_group_in \
+            None => {
+                sqlx::query_as(
+                    "SELECT listen_port, protocol, NULLIF(sni, '') AS sni, device_group_in \
                  FROM forward_rules WHERE id = ?",
-            )
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?,
-            Some(uid) => sqlx::query_as(
-                "SELECT listen_port, protocol, NULLIF(sni, '') AS sni, device_group_in \
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(
+                    "SELECT listen_port, protocol, NULLIF(sni, '') AS sni, device_group_in \
                  FROM forward_rules WHERE id = ? AND uid = ?",
-            )
-            .bind(id)
-            .bind(uid)
-            .fetch_optional(&mut *tx)
-            .await?,
+                )
+                .bind(id)
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
         };
         let Some((cur_port, cur_proto, cur_sni, cur_group_in)) = current else {
             return Ok(0);
@@ -806,14 +838,12 @@ impl RuleRepository for SqliteRepository {
 
     async fn reset_rule_traffic(&self, id: i64, scope: &ResourceScope) -> Result<u64, DbError> {
         let result = match scope.owner_id() {
-            None => {
-                sqlx::query("UPDATE forward_rules SET traffic_used = 0 WHERE id = ?").bind(id)
+            None => sqlx::query("UPDATE forward_rules SET traffic_used = 0 WHERE id = ?").bind(id),
+            Some(uid) => {
+                sqlx::query("UPDATE forward_rules SET traffic_used = 0 WHERE id = ? AND uid = ?")
+                    .bind(id)
+                    .bind(uid)
             }
-            Some(uid) => sqlx::query(
-                "UPDATE forward_rules SET traffic_used = 0 WHERE id = ? AND uid = ?",
-            )
-            .bind(id)
-            .bind(uid),
         }
         .execute(&self.pool)
         .await?;

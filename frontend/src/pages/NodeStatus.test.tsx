@@ -1,3 +1,4 @@
+import type { ComponentProps } from 'react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, act, fireEvent } from '@testing-library/react';
 import { Modal, message } from 'antd';
@@ -5,11 +6,22 @@ import { Modal, message } from 'antd';
 // Mock the api client + auth hook before importing the page under test.
 const { mockGet, mockPost } = vi.hoisted(() => ({ mockGet: vi.fn(), mockPost: vi.fn() }));
 const { mockUseAuth } = vi.hoisted(() => ({ mockUseAuth: vi.fn() }));
+const { groupSectionRenderSpy } = vi.hoisted(() => ({ groupSectionRenderSpy: vi.fn() }));
 
 vi.mock('../api/client', () => ({
   default: { get: mockGet, post: mockPost, delete: vi.fn() },
 }));
 vi.mock('../auth/useAuth', () => ({ useAuth: mockUseAuth }));
+vi.mock('../components/nodes/NodeDesktopTable', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../components/nodes/NodeDesktopTable')>();
+  return {
+    ...actual,
+    NodeDesktopTable: (props: ComponentProps<typeof actual.NodeDesktopTable>) => {
+      groupSectionRenderSpy(props.rows[0]?.group_id);
+      return <actual.NodeDesktopTable {...props} />;
+    },
+  };
+});
 
 import NodeStatus from './NodeStatus';
 import { stableGroupedRows, compareNodeRows } from '../components/nodes/sort';
@@ -45,6 +57,7 @@ beforeEach(() => {
   mockGet.mockReset();
   mockPost.mockReset();
   mockUseAuth.mockReset();
+  groupSectionRenderSpy.mockReset();
   vi.useFakeTimers();
 });
 afterEach(() => {
@@ -65,9 +78,15 @@ describe('NodeStatus page data source', () => {
     await flush();
 
     expect(screen.getByText('admin-grp')).toBeInTheDocument();
-    expect(mockGet).toHaveBeenCalledWith('/nodes');
-    expect(mockGet).toHaveBeenCalledWith('/system/version');
-    expect(mockGet).not.toHaveBeenCalledWith('/nodes/shared');
+    expect(mockGet).toHaveBeenCalledWith(
+      '/nodes',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(mockGet).toHaveBeenCalledWith(
+      '/system/version',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    );
+    expect(mockGet.mock.calls.some((c) => c[0] === '/nodes/shared')).toBe(false);
 
     // version must NOT be polled: advance several intervals, still exactly one
     await flush(15000);
@@ -615,5 +634,83 @@ describe('NodeStatus one-click upgrade', () => {
     expect(screen.getByText('admin-grp')).toBeInTheDocument();
     expect(screen.queryByTestId('upgrade-all')).not.toBeInTheDocument();
     expect(screen.queryByTestId('upgrade-group-1')).not.toBeInTheDocument();
+  });
+});
+
+describe('NodeStatus v1.3.5 polling & memoization', () => {
+  it('skips NodeGroupSection re-renders when live-rates or /nodes return unchanged data, and isolates cross-group updates', async () => {
+    mockUseAuth.mockReturnValue({ isAdmin: true });
+    let livePayload = [
+      { group_id: 1, node_id: 'n1', upload_bps: 1_000, download_bps: 2_000 },
+      { group_id: 2, node_id: 'm1', upload_bps: 3_000, download_bps: 4_000 },
+    ];
+    mockGet.mockImplementation((url: string) => {
+      if (url === '/nodes') {
+        // Fresh JSON objects every poll, identical field values
+        return Promise.resolve(
+          ok([
+            { ...adminNode, group_id: 1, group_name: 'grp-1', group_sort_order: 1, node_id: 'n1' },
+            { ...adminNode, group_id: 2, group_name: 'grp-2', group_sort_order: 2, node_id: 'm1' },
+          ]),
+        );
+      }
+      if (url === '/system/version') return Promise.resolve(version);
+      if (url === '/nodes/live-rates') {
+        return Promise.resolve(ok(livePayload.map((item) => ({ ...item }))));
+      }
+      return Promise.reject(new Error(`unexpected ${url}`));
+    });
+
+    render(<NodeStatus />);
+    await flush();
+    expect(screen.getByText('grp-1')).toBeInTheDocument();
+    expect(screen.getByText('grp-2')).toBeInTheDocument();
+
+    groupSectionRenderSpy.mockClear();
+
+    // Two 2s live-rate polls + one 5s /nodes poll returning identical values -> 0 group re-renders
+    await flush(2000);
+    await flush(3000);
+    expect(groupSectionRenderSpy).not.toHaveBeenCalled();
+
+    // Now ONLY group 1 changes live rate -> group 1 re-renders, group 2 does NOT
+    livePayload = [
+      { group_id: 1, node_id: 'n1', upload_bps: 9_000, download_bps: 8_000 },
+      { group_id: 2, node_id: 'm1', upload_bps: 3_000, download_bps: 4_000 },
+    ];
+    await flush(2000);
+    expect(groupSectionRenderSpy).toHaveBeenCalledWith(1);
+    expect(groupSectionRenderSpy).not.toHaveBeenCalledWith(2);
+  });
+
+  it('pauses /nodes polling while document.hidden is true and immediately fetches on visibilitychange', async () => {
+    mockUseAuth.mockReturnValue({ isAdmin: true });
+    mockGet.mockImplementation((url: string) => {
+      if (url === '/nodes') return Promise.resolve(ok([adminNode]));
+      if (url === '/system/version') return Promise.resolve(version);
+      if (url === '/nodes/live-rates') return Promise.resolve(ok([]));
+      return Promise.reject(new Error(`unexpected ${url}`));
+    });
+
+    let isHidden = true;
+    const hiddenSpy = vi.spyOn(document, 'hidden', 'get').mockImplementation(() => isHidden);
+    try {
+      render(<NodeStatus />);
+      await flush(10_000);
+      expect(mockGet.mock.calls.filter((c) => c[0] === '/nodes')).toHaveLength(0);
+      expect(mockGet.mock.calls.filter((c) => c[0] === '/nodes/live-rates')).toHaveLength(0);
+
+      isHidden = false;
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+      expect(mockGet.mock.calls.filter((c) => c[0] === '/nodes')).toHaveLength(1);
+      expect(mockGet.mock.calls.filter((c) => c[0] === '/nodes/live-rates')).toHaveLength(1);
+      expect(screen.getByText('admin-grp')).toBeInTheDocument();
+    } finally {
+      hiddenSpy.mockRestore();
+    }
   });
 });

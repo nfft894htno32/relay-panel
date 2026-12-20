@@ -34,6 +34,12 @@ impl RuleCounterHandle {
     pub fn add_download(&self, n: u64) {
         self.0 .1.fetch_add(n, Ordering::Relaxed);
     }
+
+    /// Detached counter handle for synchronous unit-test fixtures.
+    #[cfg(test)]
+    pub fn new_for_test() -> Self {
+        Self(Arc::new((AtomicU64::new(0), AtomicU64::new(0))))
+    }
 }
 
 pub struct TrafficCounter {
@@ -87,6 +93,9 @@ impl TrafficCounter {
         }
     }
 
+    // node-v1.3.2 (N8): both TCP and UDP forwarding paths now hold lock-free
+    // `RuleCounterHandle`s; `add` remains as a convenience helper for tests.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn add(&self, rule_id: i64, upload: u64, download: u64) {
         // Fast path: rule already present → shared read lock + atomic add.
         {
@@ -362,9 +371,18 @@ pub const UDP_SESSION_TIMEOUT: Duration = Duration::from_secs(60);
 /// Locking: TCP uses an `AtomicU64` (lock-free); UDP uses a sharded `DashMap`
 /// keyed by (client, rule), so a per-packet `udp_touch` takes only that shard's
 /// lock (v1.0.9) — never a process-wide lock that could block forwarding.
+#[derive(Debug, Clone, Copy)]
+struct UdpEntry {
+    last_active: Instant,
+    /// Monotonic listener instance ID (`udp::next_udp_listener_id`), preventing
+    /// an abnormally aborted old listener's `SessionsTeardown::drop` from wiping
+    /// a newly restarted listener's session for the same `(client_addr, rule_id)`.
+    owner_id: u64,
+}
+
 pub struct ConnectionTracker {
     tcp: Arc<AtomicU64>,
-    udp: DashMap<UdpSessionKey, Instant>,
+    udp: DashMap<UdpSessionKey, UdpEntry>,
 }
 
 /// Identity of a single UDP "connection". A client's source port plus the
@@ -406,7 +424,7 @@ impl ConnectionTracker {
     /// created (so the caller can emit an "opened" log) and `false` if an
     /// existing session was merely refreshed. Lazily prunes expired sessions
     /// belonging to ANY rule before inserting/refreshing.
-    pub async fn udp_touch(&self, client_addr: SocketAddr, rule_id: i64) -> bool {
+    pub async fn udp_touch(&self, client_addr: SocketAddr, rule_id: i64, owner_id: u64) -> bool {
         let key = UdpSessionKey {
             client_addr,
             rule_id,
@@ -417,11 +435,19 @@ impl ConnectionTracker {
         // handled by the periodic sweeper (udp_prune_expired) and current().
         let is_new = match self.udp.entry(key) {
             Entry::Occupied(mut e) => {
-                *e.get_mut() = Instant::now();
+                let entry = e.get_mut();
+                entry.last_active = Instant::now();
+                // node-v1.3.2: never downgrade ownership to an older dying listener.
+                if owner_id >= entry.owner_id {
+                    entry.owner_id = owner_id;
+                }
                 false
             }
             Entry::Vacant(e) => {
-                e.insert(Instant::now());
+                e.insert(UdpEntry {
+                    last_active: Instant::now(),
+                    owner_id,
+                });
                 true
             }
         };
@@ -438,13 +464,21 @@ impl ConnectionTracker {
         is_new
     }
 
-    /// Remove a single UDP session (e.g. when its outbound recv loop ends).
-    pub async fn udp_close(&self, client_addr: SocketAddr, rule_id: i64) {
+    /// Remove a single UDP session synchronously iff owned by `owner_id`
+    /// (e.g. from `SessionsTeardown::drop` when a UDP listener stops or restarts).
+    ///
+    /// node-v1.3.2 (N9): ownership check ensures an abnormally aborted old
+    /// listener cannot delete a newly restarted listener's session.
+    pub fn udp_close_sync(&self, client_addr: SocketAddr, rule_id: i64, owner_id: u64) {
         let key = UdpSessionKey {
             client_addr,
             rule_id,
         };
-        if self.udp.remove(&key).is_some() {
+        if self
+            .udp
+            .remove_if(&key, |_, entry| entry.owner_id == owner_id)
+            .is_some()
+        {
             tracing::debug!(
                 "udp session closed (client={}, rule={}), udp_active={}",
                 client_addr,
@@ -454,10 +488,37 @@ impl ConnectionTracker {
         }
     }
 
-    /// Drop every UDP session older than `UDP_SESSION_TIMEOUT`. Called both by
-    /// the UDP listener's periodic sweeper and as part of `current()`.
+    /// Remove a single UDP session (e.g. when its outbound recv loop ends).
+    pub async fn udp_close(&self, client_addr: SocketAddr, rule_id: i64, owner_id: u64) {
+        self.udp_close_sync(client_addr, rule_id, owner_id);
+    }
+
+    /// Drop every UDP session older than `UDP_SESSION_TIMEOUT`. Called by the
+    /// process-wide UDP pruner (`spawn_udp_pruner`) and as part of `current()`.
     pub async fn udp_prune_expired(&self) -> usize {
         prune_expired(&self.udp)
+    }
+
+    /// node-v1.3.2 (N9): spawn one process-wide 15s UDP session expiry pruner,
+    /// replacing per-listener duplicate global scans and ensuring expired UDP
+    /// entries are pruned even after the last UDP listener is deleted.
+    pub fn spawn_udp_pruner(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        self.spawn_udp_pruner_with_interval(Duration::from_secs(15))
+    }
+
+    pub fn spawn_udp_pruner_with_interval(
+        self: &Arc<Self>,
+        period: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let tracker = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(period);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                tracker.udp_prune_expired().await;
+            }
+        })
     }
 
     /// Total active connections reported to the panel:
@@ -476,10 +537,10 @@ impl ConnectionTracker {
 /// many were removed. `retain` runs per shard; `before`/`after` are read across
 /// shards without a global lock, so use saturating_sub in case a concurrent
 /// insert lands between the two reads.
-fn prune_expired(map: &DashMap<UdpSessionKey, Instant>) -> usize {
+fn prune_expired(map: &DashMap<UdpSessionKey, UdpEntry>) -> usize {
     let now = Instant::now();
     let before = map.len();
-    map.retain(|_, last_active| now.duration_since(*last_active) < UDP_SESSION_TIMEOUT);
+    map.retain(|_, entry| now.duration_since(entry.last_active) < UDP_SESSION_TIMEOUT);
     let removed = before.saturating_sub(map.len());
     if removed > 0 {
         tracing::debug!(
@@ -631,7 +692,8 @@ async fn send_batch(config: &NodeConfig, batch: &PendingBatch) -> BatchOutcome {
             }
             match r.json::<ApiResponse<()>>().await {
                 Ok(resp) if resp.code == 0 => {
-                    tracing::info!("report_traffic HTTP {} code 0", status);
+                    // node-v1.3.2 (N7): downgrade 10s healthy traffic ack from info! to debug!.
+                    tracing::debug!("report_traffic HTTP {} code 0", status);
                     BatchOutcome::Applied
                 }
                 // Refused before anything was written — a malformed or
@@ -677,6 +739,75 @@ async fn send_batch(config: &NodeConfig, batch: &PendingBatch) -> BatchOutcome {
     }
 }
 
+/// node-v1.3.2: combined primary-partition + multi-disk snapshot gathered
+/// strictly inside `DiskCollector`'s single-flight `spawn_blocking` job (with
+/// a 3s timeout) so Tokio async worker threads never block on `statvfs`.
+#[derive(Clone, Default)]
+struct CollectedDisks {
+    disk_total: Option<u64>,
+    disk_used: Option<u64>,
+    disk_usage_percent: Option<f32>,
+    disk_mount: Option<String>,
+    disk_list: Vec<DiskUsage>,
+}
+
+fn collect_node_disks(fallback_disks: &std::sync::Mutex<Disks>) -> CollectedDisks {
+    let disk_list = crate::disks::collect_disks();
+    if let Some(root) = disk_list.iter().find(|d| d.mount == "/" && d.total > 0) {
+        let pct = (root.used as f64 / root.total as f64 * 100.0) as f32;
+        return CollectedDisks {
+            disk_total: Some(root.total),
+            disk_used: Some(root.used),
+            disk_usage_percent: Some(pct),
+            disk_mount: Some(root.mount.clone()),
+            disk_list,
+        };
+    }
+
+    // Container overlay `/` on Linux, or Windows / non-Linux host where
+    // `/proc/self/mountinfo` is absent: refresh sysinfo `Disks` here on the
+    // blocking thread (still single-flighted and bounded by the 3s timeout).
+    let mut disks = fallback_disks
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if disks.list().is_empty() {
+        disks.refresh_list();
+    } else {
+        disks.refresh();
+    }
+    let pick = disks
+        .list()
+        .iter()
+        .find(|d| d.mount_point().to_string_lossy() == "/")
+        .or_else(|| disks.list().first());
+    let (disk_total, disk_used, disk_usage_percent, disk_mount) = match pick {
+        Some(d) => {
+            let total = d.total_space();
+            let avail = d.available_space();
+            let used = total.saturating_sub(avail);
+            let pct = if total > 0 {
+                (used as f64 / total as f64 * 100.0) as f32
+            } else {
+                0.0
+            };
+            (
+                Some(total),
+                Some(used),
+                Some(pct),
+                Some(d.mount_point().to_string_lossy().into_owned()),
+            )
+        }
+        None => (None, None, None, None),
+    };
+    CollectedDisks {
+        disk_total,
+        disk_used,
+        disk_usage_percent,
+        disk_mount,
+        disk_list,
+    }
+}
+
 /// Report real system metrics: CPU %, memory %, active connections, uptime.
 ///
 /// `sys` is shared (Arc<Mutex>) because sysinfo's System is not Sync across
@@ -696,7 +827,10 @@ async fn send_batch(config: &NodeConfig, batch: &PendingBatch) -> BatchOutcome {
 ///   `spawn_public_ip_refresher`); `None` until/unless detected.
 pub struct NodeMetrics {
     sys: Mutex<System>,
-    disks: Mutex<Disks>,
+    /// node-v1.3.2: refreshed exclusively inside `disk_collector`'s off-thread
+    /// `spawn_blocking` closure when `/` is not present in `collect_disks()`
+    /// (Docker overlay root or non-Linux hosts).
+    disks: Arc<std::sync::Mutex<Disks>>,
     networks: Mutex<Networks>,
     /// v0.4.6: the single interface we count machine traffic for. None = no
     /// interface could be selected (we log once and report zero traffic rather
@@ -708,15 +842,23 @@ pub struct NodeMetrics {
     last_net: Mutex<HashMap<String, (u64, u64)>>,
     /// When the previous network sample was taken (for bps denominator).
     last_net_at: Mutex<Option<Instant>>,
-    /// Runs the per-disk `statvfs` collection one at a time (see
-    /// `DiskCollector`) and remembers its last result across snapshots.
-    disk_collector: crate::disks::DiskCollector,
+    /// Runs the per-disk `statvfs` + fallback `Disks` collection one at a time
+    /// (see `DiskCollector`) and remembers its last result across snapshots.
+    disk_collector: crate::disks::DiskCollector<CollectedDisks>,
     /// v0.4.15: public egress IPs detected independently per address family.
     /// `public_ipv4` doubles as the legacy `public_ip` for backward-compat
     /// (older panels read `public_ip`). `public_ipv6` is None when the node
     /// has no IPv6 connectivity; one family failing NEVER clears the other.
+    /// node-v1.3.2: serializes concurrent V4/V6 updates with rebuilding
+    /// `own_public_ips_cache` so initial dual-stack discoveries can never
+    /// overwrite the cache with a stale single-IP snapshot.
+    public_ip_update_lock: Mutex<()>,
     public_ipv4: RwLock<Option<String>>,
     public_ipv6: RwLock<Option<String>>,
+    /// node-v1.3.2 (N3): pre-parsed canonical public IPs updated whenever
+    /// `public_ipv4` / `public_ipv6` changes so SNI anti-loop reads an `Arc<[IpAddr]>`
+    /// synchronously without acquiring two async `RwLock`s or parsing strings.
+    own_public_ips_cache: std::sync::RwLock<Arc<[std::net::IpAddr]>>,
 }
 
 impl NodeMetrics {
@@ -735,14 +877,16 @@ impl NodeMetrics {
         }
         Self {
             sys: Mutex::new(System::new()),
-            disks: Mutex::new(Disks::new_with_refreshed_list()),
+            disks: Arc::new(std::sync::Mutex::new(Disks::new())),
             networks: Mutex::new(Networks::new_with_refreshed_list()),
             network_interface: RwLock::new(selected),
             last_net: Mutex::new(HashMap::new()),
             last_net_at: Mutex::new(None),
             disk_collector: crate::disks::DiskCollector::default(),
+            public_ip_update_lock: Mutex::new(()),
             public_ipv4: RwLock::new(None),
             public_ipv6: RwLock::new(None),
+            own_public_ips_cache: std::sync::RwLock::new(Arc::from(&[][..])),
         }
     }
 
@@ -844,7 +988,7 @@ impl NodeMetrics {
     /// refresher uses set_public_ipv4 / set_public_ipv6 directly.
     #[allow(dead_code)]
     pub async fn set_public_ip(&self, ip: Option<String>) {
-        *self.public_ipv4.write().await = ip;
+        self.set_public_ipv4(ip).await;
     }
 
     #[allow(dead_code)]
@@ -853,7 +997,9 @@ impl NodeMetrics {
     }
 
     pub async fn set_public_ipv4(&self, ip: Option<String>) {
+        let _guard = self.public_ip_update_lock.lock().await;
         *self.public_ipv4.write().await = ip;
+        self.rebuild_own_public_ips_cache_locked().await;
     }
 
     pub async fn public_ipv4(&self) -> Option<String> {
@@ -861,27 +1007,42 @@ impl NodeMetrics {
     }
 
     pub async fn set_public_ipv6(&self, ip: Option<String>) {
+        let _guard = self.public_ip_update_lock.lock().await;
         *self.public_ipv6.write().await = ip;
+        self.rebuild_own_public_ips_cache_locked().await;
     }
 
     pub async fn public_ipv6(&self) -> Option<String> {
         self.public_ipv6.read().await.clone()
     }
 
-    /// Return all known public IPs of this node (`public_ipv4` and `public_ipv6`)
-    /// parsed as `IpAddr`, used by the SNI anti-loop gate.
-    pub async fn own_public_ips(&self) -> Vec<std::net::IpAddr> {
-        let mut ips = Vec::new();
+    /// node-v1.3.2 (N3): recompute the pre-parsed canonical `Arc<[IpAddr]>`
+    /// cache while holding `public_ip_update_lock` so concurrent V4/V6 updates
+    /// never regress the cache to a single-IP snapshot for 30 min.
+    async fn rebuild_own_public_ips_cache_locked(&self) {
+        let mut ips = Vec::with_capacity(2);
         for lock in [&self.public_ipv4, &self.public_ipv6] {
             if let Some(s) = lock.read().await.as_deref() {
                 if let Ok(ip) = s.trim().parse::<std::net::IpAddr>() {
-                    if !ips.contains(&ip) {
-                        ips.push(ip);
+                    let canonical = ip.to_canonical();
+                    if !ips.contains(&canonical) {
+                        ips.push(canonical);
                     }
                 }
             }
         }
-        ips
+        *self.own_public_ips_cache.write().unwrap() = Arc::from(ips);
+    }
+
+    /// Return all known public IPs of this node (`public_ipv4` and `public_ipv6`)
+    /// pre-parsed and canonicalized as `Arc<[IpAddr]>`, used by the SNI anti-loop gate.
+    ///
+    /// node-v1.3.2 (N3): synchronous `Arc` clone from `own_public_ips_cache` —
+    /// eliminates two async `RwLock` reads, `Vec` allocation, and `IpAddr::parse`
+    /// on every incoming SNI TCP connection.
+    #[inline]
+    pub fn own_public_ips(&self) -> Arc<[std::net::IpAddr]> {
+        self.own_public_ips_cache.read().unwrap().clone()
     }
 }
 
@@ -1072,65 +1233,25 @@ impl NodeMetrics {
             )
         };
 
-        // --- Primary disk (root partition `/`) ---
-        // Refresh before reading: without this disks only reflects the snapshot
-        // taken at NodeMetrics::new(), so disk usage never changes after start.
-        let (disk_total, disk_used, disk_usage_percent, disk_mount) = {
-            let mut disks = self.disks.lock().await;
-            disks.refresh();
-            // Pick the mount point matching `/` exactly; fall back to the first
-            // disk if none matches exactly. total/available come from sysinfo.
-            let pick = disks
-                .list()
-                .iter()
-                .find(|d| d.mount_point().to_string_lossy() == "/")
-                .or_else(|| disks.list().first());
-            match pick {
-                Some(d) => {
-                    let total = d.total_space();
-                    let avail = d.available_space();
-                    let used = total.saturating_sub(avail);
-                    let pct = if total > 0 {
-                        (used as f64 / total as f64 * 100.0) as f32
-                    } else {
-                        0.0
-                    };
-                    (
-                        Some(total),
-                        Some(used),
-                        Some(pct),
-                        Some(d.mount_point().to_string_lossy().into_owned()),
-                    )
-                }
-                None => (None, None, None, None),
-            }
-        };
-
-        // --- Every local disk, for the hover list and the detail drawer ---
-        // `statvfs` can stall on a failing disk, so it runs off the async
-        // threads and under a deadline; a miss only means no list this time.
-        // A hung disk would strand its thread for good, so only one collection
-        // ever runs; while it does, reports carry the last finished list.
-        let disk_list = self
+        // --- Primary disk + every local disk (off-thread, single-flight, 3s timeout) ---
+        // node-v1.3.2: `statvfs` (including inside `sysinfo::Disks::refresh()`) can
+        // block indefinitely on a hung/unreachable mount, so ALL disk collection
+        // runs off the Tokio async worker threads via `DiskCollector` with a 3s
+        // deadline and single-flight protection.
+        let fallback_disks = self.disks.clone();
+        let CollectedDisks {
+            disk_total,
+            disk_used,
+            disk_usage_percent,
+            disk_mount,
+            disk_list,
+        } = self
             .disk_collector
-            .collect(crate::disks::collect_disks, Duration::from_secs(3))
+            .collect(
+                move || collect_node_disks(&fallback_disks),
+                Duration::from_secs(3),
+            )
             .await;
-
-        // The primary disk's figures come from the same reading as that list when
-        // `/` is in it, so the bar and the list's `/` row cannot disagree, and
-        // both are `df`'s: sysinfo's "total - available" counts the space a
-        // filesystem keeps back for root (5% on ext4) as used. A container's `/`
-        // is not in the list (it is an overlay), and keeps sysinfo's figures.
-        let (disk_total, disk_used, disk_usage_percent, disk_mount) =
-            match disk_list.iter().find(|d| d.mount == "/" && d.total > 0) {
-                Some(d) => (
-                    Some(d.total),
-                    Some(d.used),
-                    Some((d.used as f64 / d.total as f64 * 100.0) as f32),
-                    Some(d.mount.clone()),
-                ),
-                None => (disk_total, disk_used, disk_usage_percent, disk_mount),
-            };
 
         // --- Network: real-time rate + cumulative, for the SELECTED NIC only ---
         // v0.4.6: sample_networks returns the selected interface's total_*
@@ -1324,7 +1445,8 @@ pub async fn report_status(
             }
             match r.json::<ApiResponse<()>>().await {
                 Ok(resp) if resp.code == 0 => {
-                    tracing::info!("report_status HTTP {} code 0", status);
+                    // node-v1.3.2 (N7): downgrade 10s healthy status ack from info! to debug!.
+                    tracing::debug!("report_status HTTP {} code 0", status);
                 }
                 Ok(resp) => {
                     tracing::warn!(
@@ -1694,19 +1816,19 @@ mod tests {
         let tracker = ConnectionTracker::new();
         assert_eq!(tracker.current().await, 0);
 
-        let opened = tracker.udp_touch(addr(5000), 1).await;
+        let opened = tracker.udp_touch(addr(5000), 1, 1).await;
         assert!(opened, "first touch must register a new session");
         assert_eq!(tracker.current().await, 1);
 
-        let opened2 = tracker.udp_touch(addr(5000), 1).await;
+        let opened2 = tracker.udp_touch(addr(5000), 1, 1).await;
         assert!(!opened2, "repeat touch must not register a new session");
         assert_eq!(tracker.current().await, 1);
 
-        let opened3 = tracker.udp_touch(addr(5001), 1).await;
+        let opened3 = tracker.udp_touch(addr(5001), 1, 1).await;
         assert!(opened3);
         assert_eq!(tracker.current().await, 2);
 
-        let opened4 = tracker.udp_touch(addr(5001), 2).await;
+        let opened4 = tracker.udp_touch(addr(5001), 2, 1).await;
         assert!(opened4);
         assert_eq!(tracker.current().await, 3);
     }
@@ -1719,7 +1841,10 @@ mod tests {
                 client_addr: addr(6000),
                 rule_id: 7,
             },
-            Instant::now() - (UDP_SESSION_TIMEOUT + Duration::from_secs(1)),
+            UdpEntry {
+                last_active: Instant::now() - (UDP_SESSION_TIMEOUT + Duration::from_secs(1)),
+                owner_id: 1,
+            },
         );
         assert_eq!(tracker.current().await, 0);
     }
@@ -1727,14 +1852,28 @@ mod tests {
     #[tokio::test]
     async fn udp_close_removes_a_single_session() {
         let tracker = ConnectionTracker::new();
-        tracker.udp_touch(addr(7000), 1).await;
-        tracker.udp_touch(addr(7001), 1).await;
+        tracker.udp_touch(addr(7000), 1, 1).await;
+        tracker.udp_touch(addr(7001), 1, 1).await;
         assert_eq!(tracker.current().await, 2);
 
-        tracker.udp_close(addr(7000), 1).await;
+        tracker.udp_close(addr(7000), 1, 1).await;
         assert_eq!(tracker.current().await, 1);
-        tracker.udp_close(addr(9999), 1).await;
+        tracker.udp_close(addr(9999), 1, 1).await;
         assert_eq!(tracker.current().await, 1);
+    }
+
+    #[tokio::test]
+    async fn udp_close_ignores_mismatched_owner_id_and_touch_never_downgrades() {
+        let tracker = ConnectionTracker::new();
+        tracker.udp_touch(addr(7100), 5, 2).await;
+        // Stale dying listener (owner_id = 1) must neither downgrade ownership nor remove entry.
+        tracker.udp_touch(addr(7100), 5, 1).await;
+        tracker.udp_close_sync(addr(7100), 5, 1);
+        assert_eq!(tracker.current().await, 1);
+
+        // Matching current owner (owner_id = 2) removes it cleanly.
+        tracker.udp_close_sync(addr(7100), 5, 2);
+        assert_eq!(tracker.current().await, 0);
     }
 
     #[tokio::test]
@@ -1742,8 +1881,8 @@ mod tests {
         let tracker = ConnectionTracker::new();
         let _t1 = tracker.tcp_handle();
         let _t2 = tracker.tcp_handle();
-        tracker.udp_touch(addr(8000), 1).await;
-        tracker.udp_touch(addr(8001), 1).await;
+        tracker.udp_touch(addr(8000), 1, 1).await;
+        tracker.udp_touch(addr(8001), 1, 1).await;
         assert_eq!(tracker.current().await, 4);
     }
 
@@ -1761,7 +1900,9 @@ mod tests {
         let listeners: Vec<ListenerConfig> = (0..1000)
             .map(|i| ListenerConfig {
                 rule_id: i,
-                port: 40000 + (i as u16),
+                // node-v1.3.2: use 41000..42000 (disjoint from manager::tests' 40003..40591)
+                // and tear down listeners on exit so SO_REUSEADDR never shadows sibling tests.
+                port: 41000 + (i as u16),
                 protocol: relay_shared::protocol::Protocol::Tcp,
                 targets: vec!["127.0.0.1:1".to_string()],
                 sni: None,
@@ -1781,6 +1922,7 @@ mod tests {
         let start = Instant::now();
         mgr.apply_config(&cfg).await;
         let elapsed = start.elapsed();
+        mgr.stop_accepting().await;
         assert!(
             elapsed < Duration::from_secs(2),
             "apply_config(1000 rules) took {:?}, expected < 2s",
@@ -2339,5 +2481,66 @@ mod tests {
             "the refused batch is not an acknowledged one"
         );
         assert_eq!(seen[3].acked, seen[2].batch_id);
+    }
+
+    // ── node-v1.3.2 (N9 & non-blocking disk collection): pruner & disk tests ──
+
+    #[tokio::test]
+    async fn global_udp_pruner_expires_stale_entries_without_any_listener() {
+        let tracker = Arc::new(ConnectionTracker::new());
+        tracker.udp.insert(
+            UdpSessionKey {
+                client_addr: addr(9100),
+                rule_id: 42,
+            },
+            UdpEntry {
+                last_active: Instant::now() - (UDP_SESSION_TIMEOUT + Duration::from_secs(2)),
+                owner_id: 1,
+            },
+        );
+        tracker.udp.insert(
+            UdpSessionKey {
+                client_addr: addr(9101),
+                rule_id: 42,
+            },
+            UdpEntry {
+                last_active: Instant::now(),
+                owner_id: 1,
+            },
+        );
+        assert_eq!(tracker.udp.len(), 2);
+
+        // Start ONLY the global pruner (no UDP listener running, and do NOT call
+        // `tracker.current()`, which prunes on read).
+        let pruner = tracker.spawn_udp_pruner_with_interval(Duration::from_millis(20));
+        for _ in 0..40 {
+            if tracker.udp.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        pruner.abort();
+
+        assert_eq!(
+            tracker.udp.len(),
+            1,
+            "global pruner must drop expired UDP entries even with 0 UDP listeners"
+        );
+        assert!(tracker.udp.contains_key(&UdpSessionKey {
+            client_addr: addr(9101),
+            rule_id: 42,
+        }));
+    }
+
+    #[tokio::test]
+    async fn node_metrics_snapshot_collects_primary_disk_off_async_worker() {
+        let metrics = NodeMetrics::new("auto");
+        let snap = metrics.snapshot().await;
+        assert!(
+            snap.disk_total.is_some_and(|t| t > 0),
+            "off-thread disk collector must populate primary disk_total on every OS"
+        );
+        assert!(snap.disk_used.is_some());
+        assert!(snap.disk_mount.is_some());
     }
 }

@@ -1,4 +1,5 @@
 
+import { memo, useMemo, type CSSProperties } from 'react';
 import { Typography, Button, Space, Tag, Tooltip } from 'antd';
 import { CloudDownloadOutlined, CheckCircleOutlined, CloudServerOutlined } from '@ant-design/icons';
 import type { Tfn } from './types';
@@ -31,14 +32,30 @@ interface Props {
   onEditTraffic?: (row: NodeDisplayRow) => void;
 }
 
+const MOBILE_LIST_STYLE: CSSProperties = { width: '100%' };
+const MOBILE_CARD_STYLE: CSSProperties = { border: '1px solid #f0f0f0', borderRadius: 8, padding: 10 };
+// 32×32 minimum tap target (WCAG / mobile guidance).
+const MOBILE_TAP_STYLE: CSSProperties = {
+  minWidth: 32,
+  minHeight: 32,
+  display: 'inline-flex',
+  alignItems: 'center',
+  justifyContent: 'center',
+  padding: 0,
+};
+
 /** Mobile-friendly compact list — one card per node. No wide table, no
  *  horizontal scroll. Shows: status + version + upgrade + network + speed +
  *  resource bars + uptime + a details button. */
-export function NodeMobileList({ rows, panelProtocol, latestNodeVersion = '', nodeVersionCheckFailed = false, t, openDetail, showUpgrade, onEditTraffic }: Props) {
-  const labels = { d: t('uptimeDay'), h: t('uptimeHour'), m: t('uptimeMinute'), s: t('uptimeSecond') };
+export const NodeMobileList = memo(function NodeMobileList({ rows, panelProtocol, latestNodeVersion = '', nodeVersionCheckFailed = false, t, openDetail, showUpgrade, onEditTraffic }: Props) {
+  // v1.3.5: memoize uptime labels object across mobile card renders.
+  const labels = useMemo(
+    () => ({ d: t('uptimeDay'), h: t('uptimeHour'), m: t('uptimeMinute'), s: t('uptimeSecond') }),
+    [t],
+  );
 
   return (
-    <Space orientation="vertical" style={{ width: '100%' }} size={8}>
+    <Space orientation="vertical" style={MOBILE_LIST_STYLE} size={8}>
       {rows.map((r) => {
         const isPlaceholder = !r.node_id;
         // v1.2 (PR4+PR5): the upgrade affordance mirrors the desktop ladder
@@ -54,7 +71,7 @@ export function NodeMobileList({ rows, panelProtocol, latestNodeVersion = '', no
             // table's offline rows — every figure on the card is the node's
             // last report rather than a live reading.
             className={r.online ? undefined : 'rp-node-offline-card'}
-            style={{ border: '1px solid #f0f0f0', borderRadius: 8, padding: 10 }}
+            style={MOBILE_CARD_STYLE}
           >
             {/* The machine's name has a line of its own: squeezed in beside the
                 status and version tags it shrank to a bare "…". */}
@@ -129,7 +146,7 @@ export function NodeMobileList({ rows, panelProtocol, latestNodeVersion = '', no
       })}
     </Space>
   );
-}
+});
 
 /** The mobile upgrade state for one node — mirrors the desktop upgrade
  *  column's icon/tooltip ladder (read-only: upgrading is done from the group
@@ -143,8 +160,7 @@ function MobileUpgradeAffordance({
   latestNodeVersion: string;
   t: Tfn;
 }) {
-  // 32×32 minimum tap target (WCAG / mobile guidance).
-  const tapStyle: React.CSSProperties = { minWidth: 32, minHeight: 32, display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0 };
+  const tapStyle = MOBILE_TAP_STYLE;
   switch (state) {
     case 'none':
     case 'checkFailed':

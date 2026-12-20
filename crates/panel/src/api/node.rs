@@ -37,6 +37,37 @@ pub(crate) fn config_protocol_compatible(headers: &HeaderMap) -> bool {
     }
 }
 
+/// v1.3.5: Compute a quoted 64-bit hexadecimal ETag from the serialized config bytes.
+fn compute_config_etag(bytes: &[u8]) -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::Hasher;
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    format!("\"{:016x}\"", hasher.finish())
+}
+
+/// v1.3.5: RFC 9110 `If-None-Match` weak comparison supporting multiple header lines,
+/// comma-separated entity-tag lists, `W/` weak prefixes, and `*`.
+fn if_none_match_matches(headers: &HeaderMap, etag: &str) -> bool {
+    let target = etag.strip_prefix("W/").unwrap_or(etag);
+    for header_val in headers.get_all(axum::http::header::IF_NONE_MATCH) {
+        let Ok(raw) = header_val.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let token = item.trim();
+            if token == "*" {
+                return true;
+            }
+            let normalized = token.strip_prefix("W/").unwrap_or(token).trim();
+            if normalized == target {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub async fn get_config(State(state): State<AppState>, headers: HeaderMap) -> Response {
     // v0.4.0: protocol-version gate. A node reporting a different
     // config_protocol_version (or none at all — pre-v0.4.0 node) must NOT
@@ -80,26 +111,68 @@ pub async fn get_config(State(state): State<AppState>, headers: HeaderMap) -> Re
         return StatusCode::UNAUTHORIZED.into_response();
     };
 
-    // v0.3.6: delegate to the shared `build_node_config`. This path and the WS
-    // push path (ws.rs) now use the SAME function.
-    //
-    // An empty Ok result is a legitimate "no matching rules" state. A DB Err is
-    // a transient backend failure → HTTP 503.
-    match crate::service::node_config::build_node_config(state.db.as_ref(), group.id).await {
-        Ok(cfg) => Json(cfg).into_response(),
+    // v0.3.6 / v1.3.5: reuse the `DeviceGroup` already loaded by `find_by_token` above
+    // (eliminating a duplicate `device_groups` query on every 10s poll), serialize once,
+    // and serve ETag / 304 Not Modified when the node's config snapshot has not changed.
+    let cfg =
+        match crate::service::node_config::build_node_config_for_group(state.db.as_ref(), &group)
+            .await
+        {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                tracing::error!(
+                    "get_config: build_node_config_for_group failed for group {}: {}",
+                    group.id,
+                    e
+                );
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "config unavailable: transient database error",
+                )
+                    .into_response();
+            }
+        };
+
+    let body_bytes = match serde_json::to_vec(&cfg) {
+        Ok(b) => b,
         Err(e) => {
             tracing::error!(
-                "get_config: build_node_config failed for group {}: {}",
+                "get_config: failed to serialize config for group {}: {}",
                 group.id,
                 e
             );
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "config unavailable: transient database error",
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "config serialization error",
             )
-                .into_response()
+                .into_response();
         }
+    };
+
+    let etag = compute_config_etag(&body_bytes);
+    let etag_val = axum::http::HeaderValue::from_str(&etag)
+        .expect("quoted hex ETag is always a valid ASCII HeaderValue");
+
+    if if_none_match_matches(&headers, &etag) {
+        return (
+            StatusCode::NOT_MODIFIED,
+            [(axum::http::header::ETAG, etag_val)],
+        )
+            .into_response();
     }
+
+    (
+        StatusCode::OK,
+        [
+            (
+                axum::http::header::CONTENT_TYPE,
+                axum::http::HeaderValue::from_static("application/json"),
+            ),
+            (axum::http::header::ETAG, etag_val),
+        ],
+        body_bytes,
+    )
+        .into_response()
 }
 
 pub async fn report_traffic(
@@ -372,59 +445,69 @@ pub async fn report_status(
             // frontend can tell "older node, none" from nothing by its length.
             "disks": clean_disks(&req.disks),
         });
-        // Status persistence is best-effort: the original used .ok() to swallow
-        // any DB error so a transient failure never broke the report cycle.
-        let status_json_str = status.to_string();
-        let _ = state
-            .db
-            .set(&status_key, &status_json_str)
-            .await
-            .map_err(|e| tracing::warn!("report_status: kvs set failed: {}", e));
-
-        // Accumulate per-node NIC traffic deltas and evaluate quota thresholds/exhaustion alerts.
-        if let Some(node_key) = status_key.strip_prefix("node_status:") {
-            crate::service::node_traffic::on_status_report(
-                &state,
-                &g.name,
-                node_key,
-                req.boot_upload_bytes,
-                req.boot_download_bytes,
-                req.network_interface.as_deref(),
-                &status_json_str,
-            )
-            .await;
-        }
-
-        // v1.2.4: fold this report into the node's hourly metrics bucket. The
-        // status written above is a snapshot each report overwrites; this is the
-        // only thing that survives to answer "what was it doing last night".
-        //
-        // Best-effort like the status write — a metrics failure must never break
-        // the report cycle, or the node would stop reporting traffic too.
-        //
-        // Skipped for legacy nodes that send no node_id: the series is keyed by
-        // node, and bucketing anonymous reports under a synthetic key would
-        // silently merge several machines into one line.
-        if let Some(nid) = req
+        // v1.3.5: prepare per-node NIC traffic delta under `NodeTrafficLocks`, then persist
+        // `node_status:*`, optional `node_traffic:*`, and optional `node_metrics_history`
+        // atomically in a single DB transaction before releasing the lock or firing alerts.
+        let clean_nid = req
             .node_id
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let sample = crate::db::repo::NodeMetricSample {
-                node_id: nid.to_string(),
-                group_id: g.id,
-                hour_ts: chrono::Utc::now().format("%Y-%m-%d %H:00:00").to_string(),
-                cpu: req.cpu_usage as f64,
-                mem: req.mem_usage as f64,
-                connections: req.active_connections as i64,
-            };
-            let _ = state
-                .db
-                .record_node_metrics(&sample)
-                .await
-                .map_err(|e| tracing::warn!("report_status: node metrics failed: {}", e));
+            .filter(|s| !s.is_empty());
+        let is_legacy_report = clean_nid.is_none();
+        let status_json_str = status.to_string();
+        let node_key = status_key
+            .strip_prefix("node_status:")
+            .expect("status_key always starts with node_status:");
+
+        let prepared = crate::service::node_traffic::prepare_status_report(
+            &state,
+            &g.name,
+            node_key,
+            req.boot_upload_bytes,
+            req.boot_download_bytes,
+            req.network_interface.as_deref(),
+            &status_json_str,
+        )
+        .await;
+
+        let metric_sample = clean_nid.map(|nid| crate::db::repo::NodeMetricSample {
+            node_id: nid.to_string(),
+            group_id: g.id,
+            hour_ts: chrono::Utc::now().format("%Y-%m-%d %H:00:00").to_string(),
+            cpu: req.cpu_usage as f64,
+            mem: req.mem_usage as f64,
+            connections: req.active_connections as i64,
+        });
+
+        let writes = crate::db::repo::StatusReportWrites {
+            status_key: &status_key,
+            status_json: &status_json_str,
+            traffic_record: prepared
+                .traffic_write
+                .as_ref()
+                .map(|(k, v)| (k.as_str(), v.as_str())),
+            metrics: metric_sample.as_ref(),
+        };
+
+        let committed = match state.db.apply_status_report(&writes).await {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("report_status: apply_status_report failed: {}", e);
+                false
+            }
+        };
+
+        if is_legacy_report && committed {
+            // A legacy pre-v0.3.1 node just wrote `node_status:{gid}` — clear any cached
+            // absence marker while still holding the per-node lock for `{gid}`.
+            state
+                .legacy_status_absent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&g.id);
         }
+
+        crate::service::node_traffic::finish_status_report(&state, prepared, committed);
 
         // v0.4.19: async GeoIP enrichment — fire-and-forget, never blocks the
         // status report or node forwarding. Only runs when GEOIP_ENABLED=true.
@@ -447,17 +530,17 @@ pub async fn report_status(
             });
         }
 
-        // ── v0.3.2: legacy status cleanup ──
-        // When a node upgraded to v0.3.1+ starts reporting with its new
-        // node_id key, its OLD legacy entry ("node_status:{group_id}", no
-        // node_id suffix) is left behind forever, showing as a permanently-
-        // offline ghost node. We clean it up HERE: if this report has a
-        // node_id AND a public_ip, delete the legacy key for the same group
-        // IF AND ONLY IF its stored public_ip matches (so a different-IP node
-        // sharing the group isn't wrongly deleted).
-        if let (Some(nid), Some(ref ip)) = (&req.node_id, &req.public_ip) {
-            if !nid.trim().is_empty() && !ip.is_empty() {
-                crate::service::traffic::cleanup_legacy_status(state.db.as_ref(), g.id, ip).await;
+        // ── v0.3.2 / v1.3.5: legacy status cleanup with in-memory absence cache ──
+        if let (Some(_nid), Some(ref ip)) = (clean_nid, &req.public_ip) {
+            if !ip.is_empty() {
+                crate::service::traffic::cleanup_legacy_status(
+                    state.db.as_ref(),
+                    &state.node_traffic_locks,
+                    &state.legacy_status_absent,
+                    g.id,
+                    ip,
+                )
+                .await;
             }
         }
     }
@@ -504,6 +587,8 @@ mod tests {
                 cors_origins: vec![],
                 geoip_enabled: false,
                 geoip_cache_ttl: 604_800,
+                sqlite_synchronous: Default::default(),
+                node_status_retention_days: 30,
             },
             release_cache: ReleaseCache::new(),
             node_connections: NodeConnections::new(),
@@ -512,6 +597,9 @@ mod tests {
                 std::collections::HashSet::new(),
             )),
             node_traffic_locks: crate::service::node_traffic::NodeTrafficLocks::new(),
+            legacy_status_absent: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
         };
         (state, pool)
     }
@@ -1214,5 +1302,309 @@ mod tests {
                 ("batch-b".to_string(), false)
             ]
         );
+    }
+
+    /// v1.3.5 (P2): when `apply_status_report` fails on its 3rd statement (`node_metrics_history`),
+    /// the entire transaction rolls back: no alert is dispatched, `notified_thresholds` stays unmarked,
+    /// and the next heartbeat after DB recovery computes the full cumulative NIC delta without loss.
+    #[tokio::test]
+    async fn report_status_commit_failure_suppresses_alert_and_preserves_traffic_on_retry() {
+        use crate::service::node_traffic::{load_record, save_record, NodeTrafficRecord};
+        use crate::service::notify::{NotifyConfig, NOTIFY_CONFIG_KEY, NOTIFY_HISTORY_PREFIX};
+        use relay_shared::protocol::StatusReport;
+
+        let (state, pool) = seeded_state().await;
+        // Enable notifications (empty bot token fails immediately without network and writes a
+        // `notify:history:*` delivery row whenever `spawn_alert_delivery` is invoked).
+        let notify_cfg = NotifyConfig {
+            enabled: true,
+            notify_traffic: true,
+            telegram_enabled: true,
+            telegram_bot_token: String::new(),
+            telegram_chat_id: String::new(),
+            ..Default::default()
+        };
+        state
+            .db
+            .set(
+                NOTIFY_CONFIG_KEY,
+                &serde_json::to_string(&notify_cfg).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let mk_status = |node_id: Option<&str>, up: u64, down: u64| -> StatusReport {
+            serde_json::from_value(serde_json::json!({
+                "cpu_usage": 10.0,
+                "mem_usage": 20.0,
+                "active_connections": 3,
+                "uptime_secs": 100,
+                "node_id": node_id,
+                "public_ip": "1.2.3.4",
+                "boot_upload_bytes": up,
+                "boot_download_bytes": down,
+                "network_interface": "eth0",
+            }))
+            .unwrap()
+        };
+
+        // 1. Seed baseline at 1000B up, 0B down with a 1000B total quota and 80% threshold.
+        let _ = report_status(
+            State(state.clone()),
+            auth_headers("tok-A"),
+            Json(mk_status(Some("n1"), 1000, 0)),
+        )
+        .await;
+        let mut rec = load_record(state.db.as_ref(), "10:n1")
+            .await
+            .unwrap()
+            .unwrap();
+        rec.total_bytes = 1000;
+        rec.warn_thresholds = vec![80];
+        save_record(state.db.as_ref(), "10:n1", &rec).await.unwrap();
+
+        // 2. Inject failure on the 3rd write by dropping `node_metrics_history`.
+        sqlx::query("DROP TABLE node_metrics_history")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Heartbeat reports +850B (85% >= 80% threshold), which would trigger an alert if committed.
+        let Json(r_fail) = report_status(
+            State(state.clone()),
+            auth_headers("tok-A"),
+            Json(mk_status(Some("n1"), 1850, 0)),
+        )
+        .await;
+        assert_eq!(r_fail.code, 0, "best-effort response stays 200/code=0");
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        // Rollback check: traffic record still at baseline 1000B with 0 period bytes & no alert sent!
+        let rec_after_fail: NodeTrafficRecord = load_record(state.db.as_ref(), "10:n1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rec_after_fail.used_bytes(), 0);
+        assert_eq!(rec_after_fail.last_boot_upload_bytes, Some(1000));
+        assert!(rec_after_fail.notified_thresholds.is_empty());
+        assert!(
+            state
+                .db
+                .scan_prefix(NOTIFY_HISTORY_PREFIX)
+                .await
+                .unwrap()
+                .is_empty(),
+            "rolled-back status report must NEVER dispatch an alert"
+        );
+
+        // 3. Restore `node_metrics_history` and send next heartbeat (+900B cumulative since baseline).
+        sqlx::query(SCHEMA_SQL).execute(&pool).await.unwrap();
+        let _ = report_status(
+            State(state.clone()),
+            auth_headers("tok-A"),
+            Json(mk_status(Some("n1"), 1900, 0)),
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let rec_recovered = load_record(state.db.as_ref(), "10:n1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec_recovered.used_bytes(),
+            900,
+            "full 900B delta across failed + retry heartbeats must be preserved"
+        );
+        assert_eq!(rec_recovered.notified_thresholds, vec![80]);
+        assert_eq!(
+            state
+                .db
+                .scan_prefix(NOTIFY_HISTORY_PREFIX)
+                .await
+                .unwrap()
+                .len(),
+            1,
+            "alert must fire once after transaction commits"
+        );
+    }
+
+    /// v1.3.5 (P2): verify `legacy_status_absent` short-circuits the 2nd upgraded heartbeat with
+    /// zero KVS lookup, and a subsequent legacy heartbeat (`node_id: None`) clears the marker.
+    #[tokio::test]
+    async fn legacy_status_absent_skips_second_lookup_and_resets_on_legacy_heartbeat() {
+        use relay_shared::protocol::StatusReport;
+
+        let (state, pool) = seeded_state().await;
+        let mk_req = |node_id: Option<&str>| -> StatusReport {
+            serde_json::from_value(serde_json::json!({
+                "cpu_usage": 1.0,
+                "mem_usage": 2.0,
+                "active_connections": 0,
+                "uptime_secs": 10,
+                "node_id": node_id,
+                "public_ip": "203.0.113.55",
+            }))
+            .unwrap()
+        };
+
+        // 1. First upgraded heartbeat sees no `node_status:10` -> marks group 10 in `legacy_status_absent`.
+        let _ = report_status(
+            State(state.clone()),
+            auth_headers("tok-A"),
+            Json(mk_req(Some("n1"))),
+        )
+        .await;
+        assert!(state.legacy_status_absent.lock().unwrap().contains(&10));
+
+        // 2. Sneak a `node_status:10` row directly into SQLite (bypassing `report_status`).
+        // Because group 10 is marked absent, the 2nd upgraded heartbeat must NOT query or delete it!
+        sqlx::query("INSERT INTO kvs (key, value) VALUES ('node_status:10', ?)")
+            .bind(r#"{"public_ip":"203.0.113.55"}"#)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let _ = report_status(
+            State(state.clone()),
+            auth_headers("tok-A"),
+            Json(mk_req(Some("n1"))),
+        )
+        .await;
+        assert!(
+            state.db.get("node_status:10").await.unwrap().is_some(),
+            "2nd report must short-circuit via legacy_status_absent without querying KVS"
+        );
+
+        // 3. A legacy node (`node_id: None`) reports -> clears group 10 from `legacy_status_absent`.
+        let _ = report_status(
+            State(state.clone()),
+            auth_headers("tok-A"),
+            Json(mk_req(None)),
+        )
+        .await;
+        assert!(!state.legacy_status_absent.lock().unwrap().contains(&10));
+
+        // 4. Next upgraded heartbeat with matching IP now cleans up `node_status:10` and re-caches absence.
+        let _ = report_status(
+            State(state.clone()),
+            auth_headers("tok-A"),
+            Json(mk_req(Some("n1"))),
+        )
+        .await;
+        assert!(state.db.get("node_status:10").await.unwrap().is_none());
+        assert!(state.legacy_status_absent.lock().unwrap().contains(&10));
+    }
+
+    /// v1.3.5 (P7): `get_config` returns quoted hex ETag + `Content-Type: application/json`,
+    /// answers `304 Not Modified` with empty body on strong/weak/multi-header/comma/wildcard
+    /// `If-None-Match`, and emits a new ETag with `200 OK` as soon as rules change.
+    #[tokio::test]
+    async fn get_config_serves_etag_304_not_modified_and_invalidates_on_rule_change() {
+        use axum::body::to_bytes;
+
+        let (state, pool) = seeded_state().await;
+        let base_headers = || {
+            let mut h = auth_headers("tok-A");
+            h.insert(
+                "X-Config-Protocol-Version",
+                relay_shared::protocol::CONFIG_PROTOCOL_VERSION
+                    .to_string()
+                    .parse()
+                    .unwrap(),
+            );
+            h
+        };
+
+        // 1. Initial pull -> 200 OK + ETag + valid JSON body.
+        let resp1 = get_config(State(state.clone()), base_headers()).await;
+        assert_eq!(resp1.status(), StatusCode::OK);
+        assert_eq!(
+            resp1
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "application/json"
+        );
+        let etag1 = resp1
+            .headers()
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(etag1.starts_with('"') && etag1.ends_with('"') && etag1.len() == 18);
+        let body1 = to_bytes(resp1.into_body(), 1024 * 1024).await.unwrap();
+        let parsed1: NodeConfigResponse = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(parsed1.listeners.len(), 1);
+
+        // 2. Exact If-None-Match -> 304 + empty body + same ETag.
+        let mut h_exact = base_headers();
+        h_exact.insert(axum::http::header::IF_NONE_MATCH, etag1.parse().unwrap());
+        let resp_304 = get_config(State(state.clone()), h_exact).await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+        assert_eq!(
+            resp_304
+                .headers()
+                .get(axum::http::header::ETAG)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            etag1
+        );
+        assert!(to_bytes(resp_304.into_body(), 1024)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // 3. Weak W/ prefix inside comma-separated list -> 304.
+        let mut h_weak = base_headers();
+        h_weak.insert(
+            axum::http::header::IF_NONE_MATCH,
+            format!("\"deadbeef00000000\", W/{etag1}, \"1111111111111111\"")
+                .parse()
+                .unwrap(),
+        );
+        assert_eq!(
+            get_config(State(state.clone()), h_weak).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
+
+        // 4. Multiple If-None-Match header lines -> 304.
+        let mut h_multi = base_headers();
+        h_multi.append(
+            axum::http::header::IF_NONE_MATCH,
+            "\"0000000000000000\"".parse().unwrap(),
+        );
+        h_multi.append(axum::http::header::IF_NONE_MATCH, etag1.parse().unwrap());
+        assert_eq!(
+            get_config(State(state.clone()), h_multi).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
+
+        // 5. Wildcard `*` -> 304.
+        let mut h_star = base_headers();
+        h_star.insert(axum::http::header::IF_NONE_MATCH, "*".parse().unwrap());
+        assert_eq!(
+            get_config(State(state.clone()), h_star).await.status(),
+            StatusCode::NOT_MODIFIED
+        );
+
+        // 6. Mutate rule target port -> old ETag misses and returns 200 OK with a new ETag!
+        sqlx::query("UPDATE forward_rules SET target_port = 8080 WHERE id = 100")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let mut h_stale = base_headers();
+        h_stale.insert(axum::http::header::IF_NONE_MATCH, etag1.parse().unwrap());
+        let resp2 = get_config(State(state.clone()), h_stale).await;
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let etag2 = resp2
+            .headers()
+            .get(axum::http::header::ETAG)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(etag1, etag2);
     }
 }

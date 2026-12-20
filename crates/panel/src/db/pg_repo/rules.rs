@@ -125,15 +125,21 @@ async fn batch_load_targets_pg(
 impl RuleRepository for PgRepository {
     async fn list_rules(&self, scope: &ResourceScope) -> Result<Vec<ForwardRule>, DbError> {
         let mut rules: Vec<ForwardRule> = match scope.owner_id() {
-            None => sqlx::query_as(&format!("SELECT {RULE_COLS} FROM forward_rules ORDER BY id"))
+            None => {
+                sqlx::query_as(&format!(
+                    "SELECT {RULE_COLS} FROM forward_rules ORDER BY id"
+                ))
                 .fetch_all(&self.pool)
-                .await?,
-            Some(uid) => sqlx::query_as(&format!(
-                "SELECT {RULE_COLS} FROM forward_rules WHERE uid = $1 ORDER BY id"
-            ))
-            .bind(uid)
-            .fetch_all(&self.pool)
-            .await?,
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(&format!(
+                    "SELECT {RULE_COLS} FROM forward_rules WHERE uid = $1 ORDER BY id"
+                ))
+                .bind(uid)
+                .fetch_all(&self.pool)
+                .await?
+            }
         };
         let rule_ids: Vec<i64> = rules.iter().map(|r| r.id).collect();
         let targets = batch_load_targets_pg(&self.pool, &rule_ids, false).await?;
@@ -155,19 +161,23 @@ impl RuleRepository for PgRepository {
         scope: &ResourceScope,
     ) -> Result<Option<ForwardRule>, DbError> {
         let rule: Option<ForwardRule> = match scope.owner_id() {
-            None => sqlx::query_as(&format!(
-                "SELECT {RULE_COLS} FROM forward_rules WHERE id = $1"
-            ))
-            .bind(rule_id)
-            .fetch_optional(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query_as(&format!(
-                "SELECT {RULE_COLS} FROM forward_rules WHERE id = $1 AND uid = $2"
-            ))
-            .bind(rule_id)
-            .bind(uid)
-            .fetch_optional(&self.pool)
-            .await?,
+            None => {
+                sqlx::query_as(&format!(
+                    "SELECT {RULE_COLS} FROM forward_rules WHERE id = $1"
+                ))
+                .bind(rule_id)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(&format!(
+                    "SELECT {RULE_COLS} FROM forward_rules WHERE id = $1 AND uid = $2"
+                ))
+                .bind(rule_id)
+                .bind(uid)
+                .fetch_optional(&self.pool)
+                .await?
+            }
         };
         let Some(mut rule) = rule else {
             return Ok(None);
@@ -187,25 +197,29 @@ impl RuleRepository for PgRepository {
         scope: &ResourceScope,
     ) -> Result<Vec<ForwardRuleTarget>, DbError> {
         let targets: Vec<ForwardRuleTarget> = match scope.owner_id() {
-            None => sqlx::query_as(
-                "SELECT t.* FROM forward_rule_targets t \
+            None => {
+                sqlx::query_as(
+                    "SELECT t.* FROM forward_rule_targets t \
                  JOIN forward_rules r ON r.id = t.rule_id \
                  WHERE t.rule_id = $1 \
                  ORDER BY t.position, t.id",
-            )
-            .bind(rule_id)
-            .fetch_all(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query_as(
-                "SELECT t.* FROM forward_rule_targets t \
+                )
+                .bind(rule_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(
+                    "SELECT t.* FROM forward_rule_targets t \
                  JOIN forward_rules r ON r.id = t.rule_id \
                  WHERE t.rule_id = $1 AND r.uid = $2 \
                  ORDER BY t.position, t.id",
-            )
-            .bind(rule_id)
-            .bind(uid)
-            .fetch_all(&self.pool)
-            .await?,
+                )
+                .bind(rule_id)
+                .bind(uid)
+                .fetch_all(&self.pool)
+                .await?
+            }
         };
         Ok(targets)
     }
@@ -216,25 +230,29 @@ impl RuleRepository for PgRepository {
         scope: &ResourceScope,
     ) -> Result<Vec<ForwardRuleTarget>, DbError> {
         let targets: Vec<ForwardRuleTarget> = match scope.owner_id() {
-            None => sqlx::query_as(
-                "SELECT t.* FROM forward_rule_targets t \
+            None => {
+                sqlx::query_as(
+                    "SELECT t.* FROM forward_rule_targets t \
                  JOIN forward_rules r ON r.id = t.rule_id \
                  WHERE t.rule_id = $1 AND t.enabled = TRUE \
                  ORDER BY t.position, t.id",
-            )
-            .bind(rule_id)
-            .fetch_all(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query_as(
-                "SELECT t.* FROM forward_rule_targets t \
+                )
+                .bind(rule_id)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(
+                    "SELECT t.* FROM forward_rule_targets t \
                  JOIN forward_rules r ON r.id = t.rule_id \
                  WHERE t.rule_id = $1 AND r.uid = $2 AND t.enabled = TRUE \
                  ORDER BY t.position, t.id",
-            )
-            .bind(rule_id)
-            .bind(uid)
-            .fetch_all(&self.pool)
-            .await?,
+                )
+                .bind(rule_id)
+                .bind(uid)
+                .fetch_all(&self.pool)
+                .await?
+            }
         };
         Ok(targets)
     }
@@ -254,15 +272,19 @@ impl RuleRepository for PgRepository {
     ) -> Result<(), DbError> {
         let mut tx = self.pool.begin().await?;
         let exists: Option<(i64,)> = match scope.owner_id() {
-            None => sqlx::query_as("SELECT id FROM forward_rules WHERE id = $1")
-                .bind(rule_id)
-                .fetch_optional(&mut *tx)
-                .await?,
-            Some(uid) => sqlx::query_as("SELECT id FROM forward_rules WHERE id = $1 AND uid = $2")
-                .bind(rule_id)
-                .bind(uid)
-                .fetch_optional(&mut *tx)
-                .await?,
+            None => {
+                sqlx::query_as("SELECT id FROM forward_rules WHERE id = $1")
+                    .bind(rule_id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
+            Some(uid) => {
+                sqlx::query_as("SELECT id FROM forward_rules WHERE id = $1 AND uid = $2")
+                    .bind(rule_id)
+                    .bind(uid)
+                    .fetch_optional(&mut *tx)
+                    .await?
+            }
         };
         if exists.is_none() {
             return Err(DbError::NotFound);
@@ -289,12 +311,14 @@ impl RuleRepository for PgRepository {
         }
 
         if let Some(primary) = targets.iter().find(|t| t.enabled).or(targets.first()) {
-            sqlx::query("UPDATE forward_rules SET target_addr = $1, target_port = $2 WHERE id = $3")
-                .bind(&primary.host)
-                .bind(primary.port as i32)
-                .bind(rule_id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE forward_rules SET target_addr = $1, target_port = $2 WHERE id = $3",
+            )
+            .bind(&primary.host)
+            .bind(primary.port as i32)
+            .bind(rule_id)
+            .execute(&mut *tx)
+            .await?;
         }
 
         tx.commit().await?;
@@ -308,13 +332,13 @@ impl RuleRepository for PgRepository {
         strategy: &str,
     ) -> Result<u64, DbError> {
         let result = match scope.owner_id() {
-            None => sqlx::query(
-                "UPDATE forward_rules SET load_balance_strategy = $1 WHERE id = $2",
-            )
-            .bind(strategy)
-            .bind(rule_id)
-            .execute(&self.pool)
-            .await?,
+            None => {
+                sqlx::query("UPDATE forward_rules SET load_balance_strategy = $1 WHERE id = $2")
+                    .bind(strategy)
+                    .bind(rule_id)
+                    .execute(&self.pool)
+                    .await?
+            }
             Some(uid) => sqlx::query(
                 "UPDATE forward_rules SET load_balance_strategy = $1 WHERE id = $2 AND uid = $3",
             )
@@ -335,27 +359,31 @@ impl RuleRepository for PgRepository {
         download_limit_mbps: i32,
     ) -> Result<u64, DbError> {
         let result = match scope.owner_id() {
-            None => sqlx::query(
-                "UPDATE forward_rules \
+            None => {
+                sqlx::query(
+                    "UPDATE forward_rules \
                  SET upload_limit_mbps = $1, download_limit_mbps = $2 \
                  WHERE id = $3",
-            )
-            .bind(upload_limit_mbps)
-            .bind(download_limit_mbps)
-            .bind(rule_id)
-            .execute(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query(
-                "UPDATE forward_rules \
+                )
+                .bind(upload_limit_mbps)
+                .bind(download_limit_mbps)
+                .bind(rule_id)
+                .execute(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query(
+                    "UPDATE forward_rules \
                  SET upload_limit_mbps = $1, download_limit_mbps = $2 \
                  WHERE id = $3 AND uid = $4",
-            )
-            .bind(upload_limit_mbps)
-            .bind(download_limit_mbps)
-            .bind(rule_id)
-            .bind(uid)
-            .execute(&self.pool)
-            .await?,
+                )
+                .bind(upload_limit_mbps)
+                .bind(download_limit_mbps)
+                .bind(rule_id)
+                .bind(uid)
+                .execute(&self.pool)
+                .await?
+            }
         };
         Ok(result.rows_affected())
     }
@@ -368,27 +396,31 @@ impl RuleRepository for PgRepository {
         auto_restart_minutes: i32,
     ) -> Result<u64, DbError> {
         let result = match scope.owner_id() {
-            None => sqlx::query(
-                "UPDATE forward_rules \
+            None => {
+                sqlx::query(
+                    "UPDATE forward_rules \
                  SET max_connections = $1, auto_restart_minutes = $2 \
                  WHERE id = $3",
-            )
-            .bind(max_connections)
-            .bind(auto_restart_minutes)
-            .bind(rule_id)
-            .execute(&self.pool)
-            .await?,
-            Some(uid) => sqlx::query(
-                "UPDATE forward_rules \
+                )
+                .bind(max_connections)
+                .bind(auto_restart_minutes)
+                .bind(rule_id)
+                .execute(&self.pool)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query(
+                    "UPDATE forward_rules \
                  SET max_connections = $1, auto_restart_minutes = $2 \
                  WHERE id = $3 AND uid = $4",
-            )
-            .bind(max_connections)
-            .bind(auto_restart_minutes)
-            .bind(rule_id)
-            .bind(uid)
-            .execute(&self.pool)
-            .await?,
+                )
+                .bind(max_connections)
+                .bind(auto_restart_minutes)
+                .bind(rule_id)
+                .bind(uid)
+                .execute(&self.pool)
+                .await?
+            }
         };
         Ok(result.rows_affected())
     }
@@ -427,12 +459,11 @@ impl RuleRepository for PgRepository {
     }
 
     async fn count_by_uid(&self, uid: i64) -> Result<i64, DbError> {
-        let (count,): (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM forward_rules WHERE uid = $1 AND paused = FALSE",
-        )
-        .bind(uid)
-        .fetch_one(&self.pool)
-        .await?;
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM forward_rules WHERE uid = $1 AND paused = FALSE")
+                .bind(uid)
+                .fetch_one(&self.pool)
+                .await?;
         Ok(count)
     }
 
@@ -460,15 +491,7 @@ impl RuleRepository for PgRepository {
     ) -> Result<i64, DbError> {
         let mut tx = self.pool.begin().await?;
 
-        check_port_conflict_pg(
-            &mut tx,
-            None,
-            device_group_in,
-            listen_port,
-            protocol,
-            sni,
-        )
-        .await?;
+        check_port_conflict_pg(&mut tx, None, device_group_in, listen_port, protocol, sni).await?;
 
         let (rule_id,): (i64,) = sqlx::query_as(
             "INSERT INTO forward_rules \
@@ -519,12 +542,14 @@ impl RuleRepository for PgRepository {
         }
 
         if let Some(primary) = targets.iter().find(|t| t.enabled).or(targets.first()) {
-            sqlx::query("UPDATE forward_rules SET target_addr = $1, target_port = $2 WHERE id = $3")
-                .bind(&primary.host)
-                .bind(primary.port as i32)
-                .bind(rule_id)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE forward_rules SET target_addr = $1, target_port = $2 WHERE id = $3",
+            )
+            .bind(&primary.host)
+            .bind(primary.port as i32)
+            .bind(rule_id)
+            .execute(&mut *tx)
+            .await?;
         }
 
         tx.commit().await?;
@@ -537,17 +562,21 @@ impl RuleRepository for PgRepository {
         scope: &ResourceScope,
     ) -> Result<Option<Option<i64>>, DbError> {
         let row: Option<(Option<i64>,)> = match scope.owner_id() {
-            None => sqlx::query_as("SELECT device_group_out FROM forward_rules WHERE id = $1")
+            None => {
+                sqlx::query_as("SELECT device_group_out FROM forward_rules WHERE id = $1")
+                    .bind(id)
+                    .fetch_optional(&self.pool)
+                    .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(
+                    "SELECT device_group_out FROM forward_rules WHERE id = $1 AND uid = $2",
+                )
                 .bind(id)
+                .bind(uid)
                 .fetch_optional(&self.pool)
-                .await?,
-            Some(uid) => sqlx::query_as(
-                "SELECT device_group_out FROM forward_rules WHERE id = $1 AND uid = $2",
-            )
-            .bind(id)
-            .bind(uid)
-            .fetch_optional(&self.pool)
-            .await?,
+                .await?
+            }
         };
         Ok(row.map(|(g,)| g))
     }
@@ -561,23 +590,27 @@ impl RuleRepository for PgRepository {
         let mut tx = self.pool.begin().await?;
 
         let current: Option<(i32, String, Option<String>, i64)> = match scope.owner_id() {
-            None => sqlx::query_as(
-                "SELECT listen_port, protocol, NULLIF(sni, '') AS sni, device_group_in \
+            None => {
+                sqlx::query_as(
+                    "SELECT listen_port, protocol, NULLIF(sni, '') AS sni, device_group_in \
                  FROM forward_rules WHERE id = $1 \
                  FOR UPDATE",
-            )
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?,
-            Some(uid) => sqlx::query_as(
-                "SELECT listen_port, protocol, NULLIF(sni, '') AS sni, device_group_in \
+                )
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
+            Some(uid) => {
+                sqlx::query_as(
+                    "SELECT listen_port, protocol, NULLIF(sni, '') AS sni, device_group_in \
                  FROM forward_rules WHERE id = $1 AND uid = $2 \
                  FOR UPDATE",
-            )
-            .bind(id)
-            .bind(uid)
-            .fetch_optional(&mut *tx)
-            .await?,
+                )
+                .bind(id)
+                .bind(uid)
+                .fetch_optional(&mut *tx)
+                .await?
+            }
         };
         let Some((cur_port, cur_proto, cur_sni, cur_group_in)) = current else {
             return Ok(0);
@@ -834,14 +867,12 @@ impl RuleRepository for PgRepository {
 
     async fn reset_rule_traffic(&self, id: i64, scope: &ResourceScope) -> Result<u64, DbError> {
         let result = match scope.owner_id() {
-            None => {
-                sqlx::query("UPDATE forward_rules SET traffic_used = 0 WHERE id = $1").bind(id)
+            None => sqlx::query("UPDATE forward_rules SET traffic_used = 0 WHERE id = $1").bind(id),
+            Some(uid) => {
+                sqlx::query("UPDATE forward_rules SET traffic_used = 0 WHERE id = $1 AND uid = $2")
+                    .bind(id)
+                    .bind(uid)
             }
-            Some(uid) => sqlx::query(
-                "UPDATE forward_rules SET traffic_used = 0 WHERE id = $1 AND uid = $2",
-            )
-            .bind(id)
-            .bind(uid),
         }
         .execute(&self.pool)
         .await?;

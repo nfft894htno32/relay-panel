@@ -1,6 +1,7 @@
 import { Card, Segmented, Space, Spin, Empty, message } from 'antd';
 import { Line } from '@ant-design/charts';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import axios from 'axios';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import api from '../api/client';
 import type { ApiEnvelope, NodeMetricsResponse } from '../api/types';
 import { useI18n } from '../i18n/context';
@@ -34,32 +35,42 @@ interface Point {
  * The series plots the hourly AVERAGE; the tooltip carries the peak beside it.
  * An average alone flattens exactly the spike that caused the stall.
  */
-export default function NodeMetricsChart() {
+const NodeMetricsChart = memo(function NodeMetricsChart() {
   const { t } = useI18n();
   const [range, setRange] = useState<Range>('1d');
   const [metric, setMetric] = useState<Metric>('cpu');
   const [resp, setResp] = useState<NodeMetricsResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const load = useCallback(async () => {
+  // v1.3.5: cancel stale in-flight request when switching range or unmounting,
+  // avoiding race conditions, error toasts on abort, and loading spinner flicker.
+  useEffect(() => {
+    const ac = new AbortController();
+    const { signal } = ac;
     setLoading(true);
-    try {
-      const res = await api.get<unknown, ApiEnvelope<NodeMetricsResponse>>(
-        `/stats/node-metrics?range=${range}`,
-      );
-      if (res.code !== 0 || !res.data) {
-        message.error(res.message || t('loadFailed'));
-        return;
+    (async () => {
+      try {
+        const res = await api.get<unknown, ApiEnvelope<NodeMetricsResponse>>(
+          `/stats/node-metrics?range=${range}`,
+          { signal },
+        );
+        if (signal.aborted) return;
+        if (res.code !== 0 || !res.data) {
+          message.error(res.message || t('loadFailed'));
+          return;
+        }
+        setResp(res.data);
+      } catch (err: unknown) {
+        if (axios.isCancel(err) || signal.aborted) return;
+        message.error(t('loadFailed'));
+      } finally {
+        if (!signal.aborted) setLoading(false);
       }
-      setResp(res.data);
-    } catch {
-      message.error(t('loadFailed'));
-    } finally {
-      setLoading(false);
-    }
+    })();
+    return () => {
+      ac.abort();
+    };
   }, [range, t]);
-
-  useEffect(() => { load(); }, [load]);
 
   /** Peak per (bucket, node), so the tooltip can show it next to the average. */
   const peaks = useMemo(() => {
@@ -94,7 +105,56 @@ export default function NodeMetricsChart() {
 
   const hasData = points.length > 0;
 
-  const fmt = (v: number) => formatMetric(metric, v);
+  // v1.3.5: stabilize formatter and all chart config objects; tooltip depends on
+  // [t, fmt, peaks] so peak values stay current after range/metric switches.
+  const fmt = useCallback((v: number) => formatMetric(metric, v), [metric]);
+
+  const metricOptions = useMemo(
+    () => [
+      { value: 'cpu', label: t('metricCpu') },
+      { value: 'mem', label: t('metricMem') },
+      { value: 'conn', label: t('metricConn') },
+    ],
+    [t],
+  );
+  const rangeOptions = useMemo(
+    () => [
+      { value: '1d', label: t('range1d') },
+      { value: '7d', label: t('range7d') },
+    ],
+    [t],
+  );
+  const handleMetricChange = useCallback((v: string | number) => setMetric(v as Metric), []);
+  const handleRangeChange = useCallback((v: string | number) => setRange(v as Range), []);
+
+  const scale = useMemo(() => ({ color: { range: SERIES_COLORS_LIGHT } }), []);
+  const legend = useMemo(
+    () => ({ color: { position: 'top', layout: { justifyContent: 'flex-end' } } }),
+    [],
+  );
+  const axis = useMemo(
+    () => ({
+      x: { labelAutoHide: true, labelAutoRotate: false, title: false },
+      y: { title: false, labelFormatter: fmt },
+    }),
+    [fmt],
+  );
+  const tooltip = useMemo(
+    () => ({
+      title: (d: Point) => d.label,
+      items: [
+        (d: Point & { _key?: string }) => ({
+          name: `${d.node} · ${t('metricAvg')}`,
+          value: fmt(d.value),
+        }),
+        (d: Point & { _key?: string }) => ({
+          name: t('metricPeak'),
+          value: fmt(peaks.get(d._key ?? '') ?? d.value),
+        }),
+      ],
+    }),
+    [t, fmt, peaks],
+  );
 
   return (
     <Card
@@ -104,20 +164,13 @@ export default function NodeMetricsChart() {
         <Space wrap>
           <Segmented
             value={metric}
-            onChange={(v) => setMetric(v as Metric)}
-            options={[
-              { value: 'cpu', label: t('metricCpu') },
-              { value: 'mem', label: t('metricMem') },
-              { value: 'conn', label: t('metricConn') },
-            ]}
+            onChange={handleMetricChange}
+            options={metricOptions}
           />
           <Segmented
             value={range}
-            onChange={(v) => setRange(v as Range)}
-            options={[
-              { value: '1d', label: t('range1d') },
-              { value: '7d', label: t('range7d') },
-            ]}
+            onChange={handleRangeChange}
+            options={rangeOptions}
           />
         </Space>
       }
@@ -136,28 +189,15 @@ export default function NodeMetricsChart() {
             xField="label"
             yField="value"
             colorField="node"
-            scale={{ color: { range: SERIES_COLORS_LIGHT } }}
-            legend={{ color: { position: 'top', layout: { justifyContent: 'flex-end' } } }}
-            axis={{
-              x: { labelAutoHide: true, labelAutoRotate: false, title: false },
-              y: { title: false, labelFormatter: fmt },
-            }}
-            tooltip={{
-              title: (d: Point) => d.label,
-              items: [
-                (d: Point & { _key?: string }) => ({
-                  name: `${d.node} · ${t('metricAvg')}`,
-                  value: fmt(d.value),
-                }),
-                (d: Point & { _key?: string }) => ({
-                  name: t('metricPeak'),
-                  value: fmt(peaks.get(d._key ?? '') ?? d.value),
-                }),
-              ],
-            }}
+            scale={scale}
+            legend={legend}
+            axis={axis}
+            tooltip={tooltip}
           />
         )}
       </Spin>
     </Card>
   );
-}
+});
+
+export default NodeMetricsChart;

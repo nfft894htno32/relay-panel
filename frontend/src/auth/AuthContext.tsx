@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -159,16 +160,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return () => setPasswordChangeRequiredHandler(null);
   }, []);
 
-  const value: AuthContextValue = {
-    token,
-    isAdmin,
-    user,
-    authReady,
-    mustChangePassword,
-    login,
-    logout,
-    refreshCurrentUser,
-  };
+  // v1.3.5: memoize auth context value so downstream consumers do not re-render unnecessarily.
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      token,
+      isAdmin,
+      user,
+      authReady,
+      mustChangePassword,
+      login,
+      logout,
+      refreshCurrentUser,
+    }),
+    [token, isAdmin, user, authReady, mustChangePassword, login, logout, refreshCurrentUser],
+  );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

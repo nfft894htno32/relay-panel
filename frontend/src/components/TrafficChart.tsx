@@ -1,6 +1,7 @@
 import { Card, Segmented, Select, Space, Spin, Empty, message } from 'antd';
 import { Column } from '@ant-design/charts';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import axios from 'axios';
+import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import api from '../api/client';
 import type { ApiEnvelope, TrafficHistoryResponse } from '../api/types';
 import { useI18n } from '../i18n/context';
@@ -32,34 +33,44 @@ interface Props {
  * timezone — a server-side UTC day starts at 08:00 for a CST viewer and would
  * misfile "yesterday's" traffic.
  */
-export default function TrafficChart({ rules }: Props) {
+const TrafficChart = memo(function TrafficChart({ rules }: Props) {
   const { t } = useI18n();
   const [range, setRange] = useState<Range>('7d');
   const [ruleId, setRuleId] = useState<number | undefined>(undefined);
   const [resp, setResp] = useState<TrafficHistoryResponse | null>(null);
   const [loading, setLoading] = useState(true);
 
-  const load = useCallback(async () => {
+  // v1.3.5: cancel stale in-flight request on range/rule switch or unmount,
+  // suppressing abort errors and keeping loading=true until the active request settles.
+  useEffect(() => {
+    const ac = new AbortController();
+    const { signal } = ac;
     setLoading(true);
-    try {
-      const qs = new URLSearchParams({ range });
-      if (ruleId !== undefined) qs.set('rule_id', String(ruleId));
-      const res = await api.get<unknown, ApiEnvelope<TrafficHistoryResponse>>(
-        `/stats/traffic?${qs}`,
-      );
-      if (res.code !== 0 || !res.data) {
-        message.error(res.message || t('loadFailed'));
-        return;
+    (async () => {
+      try {
+        const qs = new URLSearchParams({ range });
+        if (ruleId !== undefined) qs.set('rule_id', String(ruleId));
+        const res = await api.get<unknown, ApiEnvelope<TrafficHistoryResponse>>(
+          `/stats/traffic?${qs}`,
+          { signal },
+        );
+        if (signal.aborted) return;
+        if (res.code !== 0 || !res.data) {
+          message.error(res.message || t('loadFailed'));
+          return;
+        }
+        setResp(res.data);
+      } catch (err: unknown) {
+        if (axios.isCancel(err) || signal.aborted) return;
+        message.error(t('loadFailed'));
+      } finally {
+        if (!signal.aborted) setLoading(false);
       }
-      setResp(res.data);
-    } catch {
-      message.error(t('loadFailed'));
-    } finally {
-      setLoading(false);
-    }
+    })();
+    return () => {
+      ac.abort();
+    };
   }, [range, ruleId, t]);
-
-  useEffect(() => { load(); }, [load]);
 
   /** Zero-fill + viewer-timezone bucketing + per-line slicing. Lives in
    *  utils/trafficBuckets so the parts that actually break (timezone folding,
@@ -77,6 +88,55 @@ export default function TrafficChart({ rules }: Props) {
 
   const hasData = points.some((p) => p.billed > 0 || p.real_upload > 0 || p.real_download > 0);
 
+  // v1.3.5: stabilize Select/Segmented options, handlers, and @ant-design/charts config objects
+  // so useChart's lodash.isEqual check does not trigger full canvas redraws on no-op renders.
+  const ruleOptions = useMemo(
+    () => (rules ? rules.map((r) => ({ value: r.id, label: r.name })) : []),
+    [rules],
+  );
+  const rangeOptions = useMemo(
+    () => [
+      { value: '1d', label: t('range1d') },
+      { value: '7d', label: t('range7d') },
+      { value: '30d', label: t('range30d') },
+    ],
+    [t],
+  );
+  const handleRuleChange = useCallback((v: number | undefined) => setRuleId(v), []);
+  const handleRangeChange = useCallback((v: string | number) => setRange(v as Range), []);
+
+  const scale = useMemo(() => ({ color: { range: SERIES_COLORS_LIGHT } }), []);
+  const legend = useMemo(
+    () => ({ color: { position: 'top', layout: { justifyContent: 'flex-end' } } }),
+    [],
+  );
+  const columnStyle = useMemo(() => ({ radiusTopLeft: 4, radiusTopRight: 4 }), []);
+  const axis = useMemo(
+    () => ({
+      // 30 days of labels don't fit; let the axis thin them out.
+      x: { labelAutoHide: true, labelAutoRotate: false, title: false },
+      y: {
+        title: false,
+        labelFormatter: (v: number) => formatBytes(v),
+      },
+    }),
+    [],
+  );
+  const tooltip = useMemo(
+    () => ({
+      title: (d: ChartPoint) => d.label,
+      items: [
+        (d: ChartPoint) => ({
+          name: `${d.groupLabel} · ${t('billedTraffic')}`,
+          value: formatBytes(d.billed),
+        }),
+        (d: ChartPoint) => ({ name: t('realUpload'), value: formatBytes(d.real_upload) }),
+        (d: ChartPoint) => ({ name: t('realDownload'), value: formatBytes(d.real_download) }),
+      ],
+    }),
+    [t],
+  );
+
   return (
     <Card
       title={t('trafficHistory')}
@@ -89,18 +149,14 @@ export default function TrafficChart({ rules }: Props) {
               allowClear
               placeholder={t('allRules')}
               value={ruleId}
-              onChange={(v: number | undefined) => setRuleId(v)}
-              options={rules.map((r) => ({ value: r.id, label: r.name }))}
+              onChange={handleRuleChange}
+              options={ruleOptions}
             />
           )}
           <Segmented
             value={range}
-            onChange={(v) => setRange(v as Range)}
-            options={[
-              { value: '1d', label: t('range1d') },
-              { value: '7d', label: t('range7d') },
-              { value: '30d', label: t('range30d') },
-            ]}
+            onChange={handleRangeChange}
+            options={rangeOptions}
           />
         </Space>
       }
@@ -125,34 +181,19 @@ export default function TrafficChart({ rules }: Props) {
                responsible for it, which is the actual question being asked. */
             colorField="groupLabel"
             stack
-            scale={{ color: { range: SERIES_COLORS_LIGHT } }}
+            scale={scale}
             /* A legend is mandatory at >= 2 series: identity must never rest on
                color alone. Three of the light steps sit below 3:1 against the
                surface, so the label IS the required relief. */
-            legend={{ color: { position: 'top', layout: { justifyContent: 'flex-end' } } }}
-            style={{ radiusTopLeft: 4, radiusTopRight: 4 }}
-            axis={{
-              // 30 days of labels don't fit; let the axis thin them out.
-              x: { labelAutoHide: true, labelAutoRotate: false, title: false },
-              y: {
-                title: false,
-                labelFormatter: (v: number) => formatBytes(v),
-              },
-            }}
-            tooltip={{
-              title: (d: ChartPoint) => d.label,
-              items: [
-                (d: ChartPoint) => ({
-                  name: `${d.groupLabel} · ${t('billedTraffic')}`,
-                  value: formatBytes(d.billed),
-                }),
-                (d: ChartPoint) => ({ name: t('realUpload'), value: formatBytes(d.real_upload) }),
-                (d: ChartPoint) => ({ name: t('realDownload'), value: formatBytes(d.real_download) }),
-              ],
-            }}
+            legend={legend}
+            style={columnStyle}
+            axis={axis}
+            tooltip={tooltip}
           />
         )}
       </Spin>
     </Card>
   );
-}
+});
+
+export default TrafficChart;

@@ -680,7 +680,7 @@ impl<T: Serialize> ApiResponse<T> {
     }
     pub fn error(code: i32, message: &str) -> ApiResponse<()> {
         ApiResponse {
-            code: code,
+            code,
             message: message.into(),
             data: None,
         }

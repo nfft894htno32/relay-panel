@@ -4,10 +4,13 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use relay_shared::protocol::{ProxyProtocolConfig, ProxyProtocolVersion};
+use relay_shared::protocol::ProxyProtocolVersion;
 
 use super::gate::RuleGate;
-use super::limiter::RateLimit;
+use super::limiter::{ConnRateLimit, RateLimit};
+use super::log_throttle::{warn_throttled, LogThrottle};
+use super::proxy_protocol::PreparedProxyProtocol;
+use super::relay_io::{self, Activity};
 use super::selector::TargetSelector;
 use crate::reporter::{ConnectionTracker, TrafficCounter};
 
@@ -40,7 +43,7 @@ pub async fn serve_tcp_listener(
     rule_id: i64,
     source_ipv4: Option<Ipv4Addr>,
     gate: RuleGate,
-    proxy_protocol: Arc<ProxyProtocolConfig>,
+    proxy_protocol: Arc<PreparedProxyProtocol>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let listen_addr = listener
         .local_addr()
@@ -152,7 +155,11 @@ pub async fn serve_tcp_listener(
                 // Back off briefly to avoid a hot error loop spamming logs, then
                 // continue accepting. 100ms is short enough that real clients
                 // don't notice but long enough to shed an error storm.
-                tracing::warn!(
+                // node-v1.3.2 (N7): throttle transient accept warnings to 10s.
+                static ACCEPT_ERR_LOG: LogThrottle = LogThrottle::new();
+                warn_throttled!(
+                    &ACCEPT_ERR_LOG,
+                    10,
                     "TCP listener on {} (rule {}): transient accept error: {}; retrying in 100ms",
                     listen_addr,
                     rule_id,
@@ -198,12 +205,17 @@ async fn handle_tcp_connection(
     counter: Arc<TrafficCounter>,
     rule_id: i64,
     source_ipv4: Option<Ipv4Addr>,
-    proxy_protocol: &ProxyProtocolConfig,
+    proxy_protocol: &PreparedProxyProtocol,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let local_addr = inbound.local_addr()?;
     let (real_client, real_dst, leftover) = if proxy_protocol.accept {
-        if !super::proxy_protocol::peer_trusted(client_addr.ip(), &proxy_protocol.trusted) {
-            tracing::warn!(
+        // node-v1.3.2 (N3): check pre-parsed CIDR masks directly without string parsing.
+        if !proxy_protocol.peer_trusted(client_addr.ip()) {
+            // node-v1.3.2 (N7): throttle untrusted PROXY source warnings to 60s.
+            static UNTRUSTED_PROXY_LOG: LogThrottle = LogThrottle::new();
+            warn_throttled!(
+                &UNTRUSTED_PROXY_LOG,
+                60,
                 "TCP rule {}: {} is not a trusted PROXY protocol source; closing",
                 rule_id,
                 client_addr
@@ -222,7 +234,11 @@ async fn handle_tcp_connection(
                 h.leftover,
             ),
             Ok(Err(e)) => {
-                tracing::warn!(
+                // node-v1.3.2 (N7): throttle invalid PROXY header warnings to 60s.
+                static INVALID_PROXY_LOG: LogThrottle = LogThrottle::new();
+                warn_throttled!(
+                    &INVALID_PROXY_LOG,
+                    60,
                     "TCP rule {}: no valid PROXY header from {}: {}; closing",
                     rule_id,
                     client_addr,
@@ -231,7 +247,11 @@ async fn handle_tcp_connection(
                 return Err(e.into());
             }
             Err(_) => {
-                tracing::warn!(
+                // node-v1.3.2 (N7): throttle PROXY header timeout warnings to 60s.
+                static TIMEOUT_PROXY_LOG: LogThrottle = LogThrottle::new();
+                warn_throttled!(
+                    &TIMEOUT_PROXY_LOG,
+                    60,
                     "TCP rule {}: no PROXY header from {} within {}s; closing",
                     rule_id,
                     client_addr,
@@ -274,8 +294,9 @@ pub(super) async fn forward_to_rule_targets(
     counter: &Arc<TrafficCounter>,
     rule_id: i64,
     source_ipv4: Option<Ipv4Addr>,
-    proxy_protocol: &ProxyProtocolConfig,
+    proxy_protocol: &PreparedProxyProtocol,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let connect_timeout = super::outbound::tcp_connect_timeout();
     let mut outbound = None;
     let mut failures: Vec<String> = Vec::new();
     for idx in selector.order() {
@@ -283,8 +304,8 @@ pub(super) async fn forward_to_rule_targets(
             continue;
         };
         match tokio::time::timeout(
-            Duration::from_secs(5),
-            super::outbound::tcp_connect(target, source_ipv4, 5),
+            connect_timeout,
+            super::outbound::tcp_connect(target, source_ipv4),
         )
         .await
         {
@@ -299,7 +320,11 @@ pub(super) async fn forward_to_rule_targets(
             }
             Err(_) => {
                 selector.report(idx, false);
-                failures.push(format!("{} -> timed out after 5s", target));
+                failures.push(format!(
+                    "{} -> timed out after {}s",
+                    target,
+                    connect_timeout.as_secs()
+                ));
             }
         }
     }
@@ -312,7 +337,11 @@ pub(super) async fn forward_to_rule_targets(
             } else {
                 failures.join("; ")
             };
-            tracing::warn!(
+            // node-v1.3.2 (N7): throttle per-connection no-target warnings to 60s.
+            static NO_TARGET_LOG: LogThrottle = LogThrottle::new();
+            warn_throttled!(
+                &NO_TARGET_LOG,
+                60,
                 "TCP rule {}: no target available for client {} — {}",
                 rule_id,
                 client_addr,
@@ -327,7 +356,16 @@ pub(super) async fn forward_to_rule_targets(
     let mut outbound = outbound;
     if proxy_protocol.send != ProxyProtocolVersion::Off {
         let header = super::proxy_protocol::encode(proxy_protocol.send, real_client, real_dst);
-        outbound.write_all(&header).await?;
+        // node-v1.3.2 (N1): bound initial PROXY header write so a zero-window or
+        // stalled upstream cannot pin this connection task forever.
+        tokio::time::timeout(connect_timeout, outbound.write_all(&header))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "PROXY header write to target timed out",
+                )
+            })??;
     }
 
     let bytes = counter.handle(rule_id).await;
@@ -335,7 +373,15 @@ pub(super) async fn forward_to_rule_targets(
 
     if !initial_bytes.is_empty() {
         conn_limit.acquire_upload(initial_bytes.len() as u64).await;
-        outbound.write_all(initial_bytes).await?;
+        // node-v1.3.2 (N1): bound initial payload replay write.
+        tokio::time::timeout(connect_timeout, outbound.write_all(initial_bytes))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "initial payload write to target timed out",
+                )
+            })??;
         bytes.add_upload(initial_bytes.len() as u64);
     }
 
@@ -356,85 +402,183 @@ pub(super) async fn forward_to_rule_targets(
         return Ok(());
     }
 
-    let (mut ri, mut wi) = inbound.into_split();
-    let (mut ro, mut wo) = outbound.into_split();
-
     let counter_up = bytes.clone();
     let counter_down = bytes;
+    copy_userspace_bidirectional(
+        inbound,
+        outbound,
+        conn_limit,
+        move |n| counter_up.add_upload(n),
+        move |n| counter_down.add_download(n),
+    )
+    .await;
+
+    tracing::debug!("TCP: connection closed for {}", client_addr);
+    Ok(())
+}
+
+/// Build the `(upload, download)` directional futures for userspace TCP copying.
+///
+/// Touches [`Activity`] not only after `write_all`, but also immediately after
+/// `read` yields `n > 0` AND after `conn_limit.acquire_*` returns — ensuring a
+/// 32 KiB chunk waiting >60s inside a low-rate token bucket is never mistaken
+/// for an idle connection by the half-close or global idle watchdog.
+type BoxPump<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+
+fn make_userspace_pumps<'a>(
+    inbound: TcpStream,
+    outbound: TcpStream,
+    activity: &'a Activity,
+    conn_limit: ConnRateLimit,
+    on_up: impl Fn(u64) + Send + 'a,
+    on_down: impl Fn(u64) + Send + 'a,
+) -> (BoxPump<'a>, BoxPump<'a>) {
+    let (mut ri, mut wi) = inbound.into_split();
+    let (mut ro, mut wo) = outbound.into_split();
     let rl_up = conn_limit.clone();
     let rl_down = conn_limit;
 
     let upload = Box::pin(async move {
-        let mut buf = [0u8; 32 * 1024];
+        let mut buf = vec![0u8; 32 * 1024];
         loop {
             let n = match ri.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(_) => break,
             };
-            rl_up.acquire_upload(n as u64).await;
+            activity.touch();
+            {
+                let _throttle = activity.begin_throttle();
+                rl_up.acquire_upload(n as u64).await;
+            }
             if wo.write_all(&buf[..n]).await.is_err() {
                 break;
             }
-            counter_up.add_upload(n as u64);
+            activity.touch();
+            on_up(n as u64);
         }
         let _ = wo.shutdown().await;
     });
     let download = Box::pin(async move {
-        let mut buf = [0u8; 32 * 1024];
+        let mut buf = vec![0u8; 32 * 1024];
         loop {
             let n = match ro.read(&mut buf).await {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(_) => break,
             };
-            rl_down.acquire_download(n as u64).await;
+            activity.touch();
+            {
+                let _throttle = activity.begin_throttle();
+                rl_down.acquire_download(n as u64).await;
+            }
             if wi.write_all(&buf[..n]).await.is_err() {
                 break;
             }
-            counter_down.add_download(n as u64);
+            activity.touch();
+            on_down(n as u64);
         }
         let _ = wi.shutdown().await;
     });
+    (upload, download)
+}
 
-    let ((), ()) = tokio::join!(upload, download);
+/// node-v1.3.2 (N1): bidirectional userspace copy loop driven by
+/// [`relay_io::join_with_timeouts`].
+async fn copy_userspace_bidirectional(
+    inbound: TcpStream,
+    outbound: TcpStream,
+    conn_limit: ConnRateLimit,
+    on_up: impl Fn(u64) + Send,
+    on_down: impl Fn(u64) + Send,
+) {
+    let activity = Activity::new();
+    let (upload, download) =
+        make_userspace_pumps(inbound, outbound, &activity, conn_limit, on_up, on_down);
+    let _ = relay_io::join_with_timeouts(&activity, upload, download).await;
+}
 
-    tracing::debug!("TCP: connection closed for {}", client_addr);
-    Ok(())
+#[cfg(test)]
+async fn copy_userspace_bidirectional_cfg(
+    inbound: TcpStream,
+    outbound: TcpStream,
+    conn_limit: ConnRateLimit,
+    on_up: impl Fn(u64) + Send,
+    on_down: impl Fn(u64) + Send,
+    half_close_idle: Option<Duration>,
+    idle_timeout: Option<Duration>,
+) {
+    let activity = Activity::new();
+    let (upload, download) =
+        make_userspace_pumps(inbound, outbound, &activity, conn_limit, on_up, on_down);
+    let _ = relay_io::join_with_timeouts_cfg(
+        &activity,
+        upload,
+        download,
+        half_close_idle,
+        idle_timeout,
+    )
+    .await;
 }
 
 /// Forward an unrouted / fallback / anti-loop TCP stream to `fallback_addr`
 /// (e.g. `127.0.0.1:10443`), replaying any initial bytes already read.
 pub(super) async fn forward_to_fallback(
-    mut inbound: TcpStream,
+    inbound: TcpStream,
     initial_bytes: &[u8],
     fallback_addr: &str,
     source_ipv4: Option<Ipv4Addr>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let connect_timeout = super::outbound::tcp_connect_timeout();
     let mut outbound = match tokio::time::timeout(
-        Duration::from_secs(5),
-        super::outbound::tcp_connect(fallback_addr, source_ipv4, 5),
+        connect_timeout,
+        super::outbound::tcp_connect(fallback_addr, source_ipv4),
     )
     .await
     {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => return Err(format!("fallback connect {}: {}", fallback_addr, e).into()),
-        Err(_) => return Err(format!("fallback connect {} timed out", fallback_addr).into()),
+        Err(_) => {
+            return Err(format!(
+                "fallback connect {} timed out after {}s",
+                fallback_addr,
+                connect_timeout.as_secs()
+            )
+            .into())
+        }
     };
 
     if !initial_bytes.is_empty() {
-        outbound.write_all(initial_bytes).await?;
+        // node-v1.3.2 (N1): bound initial replay write to fallback backend.
+        tokio::time::timeout(connect_timeout, outbound.write_all(initial_bytes))
+            .await
+            .map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "initial payload write to fallback timed out",
+                )
+            })??;
     }
 
     #[cfg(target_os = "linux")]
     {
         let _ = super::splice::zero_copy_bidirectional(inbound, outbound, |_| {}, |_| {}).await;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+        // node-v1.3.2 (N1): reuse `copy_userspace_bidirectional` with unlimited
+        // rate rather than `tokio::io::copy_bidirectional` so half-close and
+        // global idle timeouts apply equally to fallback streams on non-Linux.
+        copy_userspace_bidirectional(
+            inbound,
+            outbound,
+            ConnRateLimit::unlimited(),
+            |_| {},
+            |_| {},
+        )
+        .await;
         Ok(())
     }
 }
@@ -443,7 +587,7 @@ pub(super) async fn forward_to_fallback(
 mod tests {
     use super::*;
     use crate::forwarder::outbound::bind_tcp_listener;
-    use relay_shared::protocol::LoadBalanceStrategy;
+    use relay_shared::protocol::{LoadBalanceStrategy, ProxyProtocolConfig};
     use std::net::IpAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -482,7 +626,7 @@ mod tests {
             1,
             None,
             runtime.gate(None),
-            Arc::new(ProxyProtocolConfig::default()),
+            Arc::new(PreparedProxyProtocol::default()),
         ));
         // Keep the runtime alive for the duration of the test: dropping it would
         // cancel the connection we are about to make.
@@ -552,7 +696,7 @@ mod tests {
             rule_id,
             None,
             runtime.gate(None),
-            Arc::new(pp),
+            Arc::new(PreparedProxyProtocol::from_config(&pp)),
         ));
         addr
     }
@@ -714,7 +858,7 @@ mod tests {
             rule_id,
             None,
             runtime.gate(None),
-            Arc::new(ProxyProtocolConfig::default()),
+            Arc::new(PreparedProxyProtocol::default()),
         ));
         let _runtime = runtime;
 
@@ -792,7 +936,7 @@ mod tests {
             1,
             None,
             runtime.gate(Some(2)),
-            Arc::new(ProxyProtocolConfig::default()),
+            Arc::new(PreparedProxyProtocol::default()),
         ));
         let _runtime = runtime;
 
@@ -835,5 +979,121 @@ mod tests {
             }
         }
         panic!("a freed slot was never reused — the guard did not release the cap");
+    }
+
+    /// node-v1.3.2 (N1): when a client half-closes (FIN) and the upstream target
+    /// hangs without closing its write side, `copy_userspace_bidirectional` cuts
+    /// the connection after `half_close_idle` and `ConnectionTracker` TCP active
+    /// count returns cleanly to 0.
+    #[tokio::test]
+    async fn half_close_timeout_cuts_hung_upstream_and_returns_tcp_tracker_to_zero() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hold = tokio::spawn(async move {
+            let (mut s, _) = target.accept().await.unwrap();
+            let mut b = [0u8; 64];
+            let _ = s.read(&mut b).await;
+            let _ = s.read(&mut b).await; // sees client FIN, never closes!
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let connections = Arc::new(ConnectionTracker::new());
+        let conn_clone = connections.clone();
+
+        let relay_task = tokio::spawn(async move {
+            let (inbound, _) = relay.accept().await.unwrap();
+            let _guard = conn_clone.tcp_handle();
+            let outbound = TcpStream::connect(target_addr).await.unwrap();
+            copy_userspace_bidirectional_cfg(
+                inbound,
+                outbound,
+                ConnRateLimit::unlimited(),
+                |_| {},
+                |_| {},
+                Some(Duration::from_millis(120)),
+                None,
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(relay_addr).await.unwrap();
+        client.write_all(b"hi").await.unwrap();
+        // Wait briefly so the relay task accepts and increments ConnectionTracker.
+        for _ in 0..20 {
+            if connections.tcp_active() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(connections.tcp_active(), 1);
+
+        // Client half-closes; upstream hangs silently.
+        client.shutdown().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("half-close watchdog must cut hung connection")
+            .unwrap();
+
+        assert_eq!(
+            connections.tcp_active(),
+            0,
+            "ConnectionTracker active TCP count must return to 0 after half-close cut"
+        );
+        target_hold.abort();
+    }
+
+    /// node-v1.3.2 (N1): touching `Activity` after `acquire_*` returns ensures
+    /// a chunk sleeping in a slow rate-limit bucket longer than `half_close_idle`
+    /// is not falsely killed before `write_all` delivers it.
+    #[tokio::test]
+    async fn low_rate_limit_wait_exceeding_half_close_grace_is_not_killed() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = target.accept().await.unwrap();
+            // Send 2000 bytes (initial 5000 burst pre-drained below -> ~400ms wait at 5000 B/s)
+            // and keep write side open slightly longer so download is in half-close!
+            s.write_all(&vec![0x42u8; 2000]).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = s.shutdown().await;
+        });
+
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let rl = RateLimit::new(None, Some(5_000));
+        // Pre-drain initial 5_000 B burst so the 1_000 B chunk below sleeps ~200ms
+        // inside `acquire_download` (> 100ms `half_close_idle`!).
+        let conn_limit = rl.for_client("127.0.0.1".parse().unwrap());
+        conn_limit.acquire_download(5_000).await;
+
+        let relay_task = tokio::spawn(async move {
+            let (inbound, _) = relay.accept().await.unwrap();
+            let outbound = TcpStream::connect(target_addr).await.unwrap();
+            copy_userspace_bidirectional_cfg(
+                inbound,
+                outbound,
+                conn_limit,
+                |_| {},
+                |_| {},
+                Some(Duration::from_millis(100)),
+                None,
+            )
+            .await;
+        });
+
+        let mut client = TcpStream::connect(relay_addr).await.unwrap();
+        // Half-close upload immediately so half-close watchdog is active while
+        // download sleeps ~400ms inside `acquire_download` for 2000 bytes!
+        client.shutdown().await.unwrap();
+        let mut got = Vec::new();
+        client.read_to_end(&mut got).await.unwrap();
+        relay_task.await.unwrap();
+        assert_eq!(
+            got.len(),
+            2000,
+            "all rate-limited bytes must arrive without false half-close cutoff"
+        );
     }
 }

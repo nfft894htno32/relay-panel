@@ -107,4 +107,36 @@ describe('PanelUpdateButton', () => {
     await flush(3000);
     expect(mockGet.mock.calls.filter((c) => c[0] === '/health')).toHaveLength(0);
   });
+
+  it('prevents overlapping /health polls and clears the 1500ms reload timer on unmount', async () => {
+    let resolveHealth!: (v: { status: string; version: string }) => void;
+    mockGet.mockImplementation((url: string) => {
+      if (url === '/system/panel-update') return Promise.resolve(ok(status({})));
+      if (url === '/health') {
+        return new Promise((res) => {
+          resolveHealth = res;
+        });
+      }
+      return Promise.reject(new Error(url));
+    });
+    mockPost.mockResolvedValue(ok({ target: 'v1.2.11' }));
+
+    const { unmount } = renderButton();
+    await flush();
+    await clickUpdateAndConfirm();
+
+    // First 3s tick starts /health; second 3s tick while still pending must not overlap
+    await flush(3000);
+    await flush(3000);
+    expect(mockGet.mock.calls.filter((c) => c[0] === '/health')).toHaveLength(1);
+
+    // Resolve with new version -> schedules 1500ms reload timer, then unmount before 1500ms
+    await act(async () => {
+      resolveHealth({ status: 'ok', version: '1.2.11' });
+      await Promise.resolve();
+    });
+    unmount();
+    await flush(2000);
+    expect(reload).not.toHaveBeenCalled();
+  });
 });

@@ -2,12 +2,117 @@ use crate::config::NodeConfig;
 use crate::forwarder::ForwarderManager;
 use crate::poller;
 use crate::reporter::{LiveRateSampler, NodeMetrics};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::{interval, Instant};
 use tokio_tungstenite::tungstenite::Message;
+
+/// node-v1.3.2 (N15): shared WebSocket liveness & last-config-ok state read by
+/// the 10s HTTP poll loop to relax redundant HTTP `/config` polls while WS is
+/// healthy and to resume 10s polling immediately when WS disconnects.
+pub struct WsControlState {
+    ws_live: AtomicBool,
+    last_config_ok: std::sync::Mutex<Option<std::time::Instant>>,
+    /// node-v1.3.2: shared 426 config protocol mismatch backoff deadline so
+    /// `ws_client.rs` (`config_changed`) and `main.rs` honor the same 300s backoff.
+    mismatch_until: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl WsControlState {
+    pub fn new() -> Self {
+        Self {
+            ws_live: AtomicBool::new(false),
+            last_config_ok: std::sync::Mutex::new(None),
+            mismatch_until: std::sync::Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    pub fn is_live(&self) -> bool {
+        self.ws_live.load(Ordering::Acquire)
+    }
+
+    pub fn last_config_ok(&self) -> Option<std::time::Instant> {
+        *self
+            .last_config_ok
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn mark_config_ok(&self) {
+        *self
+            .last_config_ok
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(std::time::Instant::now());
+    }
+
+    /// Clear `last_config_ok` after a transient `config_changed` fetch failure
+    /// so the next 10s loop tick retries immediately instead of waiting 60s.
+    pub fn clear_config_ok(&self) {
+        *self
+            .last_config_ok
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    pub fn mismatch_until(&self) -> Option<std::time::Instant> {
+        *self
+            .mismatch_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Record a 426 mismatch backoff deadline; returns `true` if already set.
+    pub fn set_mismatch_until(&self, until: std::time::Instant) -> bool {
+        let mut guard = self
+            .mismatch_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let already = guard.is_some();
+        *guard = Some(until);
+        already
+    }
+
+    /// Clear any active 426 mismatch backoff; returns `true` if one was active.
+    pub fn clear_mismatch_until(&self) -> bool {
+        self.mismatch_until
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .is_some()
+    }
+}
+
+impl Default for WsControlState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// node-v1.3.2 (N15): RAII guard ensuring `ws_live` only flips to `true` after
+/// the initial WS config snapshot is applied and unconditionally resets to
+/// `false` when `connect_and_run` exits via any path (disconnect, error,
+/// heartbeat timeout, task abort, or panic).
+struct WsLiveGuard<'a>(&'a AtomicBool);
+
+impl<'a> WsLiveGuard<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(false, Ordering::Release);
+        Self(flag)
+    }
+
+    fn set_live(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Drop for WsLiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 /// Send a Ping every this many seconds. Must be comfortably shorter than the
 /// panel's READ_TIMEOUT (120s) and any reverse-proxy/CDN idle timeout (often
@@ -58,6 +163,7 @@ pub async fn run_ws_loop(
     manager: &Arc<Mutex<ForwarderManager>>,
     node_id: &str,
     metrics: &Arc<NodeMetrics>,
+    state: &WsControlState,
 ) {
     let ws_url = derive_ws_url(&config.panel_url);
     let mut backoff = 1u64;
@@ -69,7 +175,16 @@ pub async fn run_ws_loop(
     loop {
         tracing::info!("websocket connecting to {} ...", ws_url);
 
-        let exit = connect_and_run(&ws_url, &config.token, config, manager, node_id, metrics).await;
+        let exit = connect_and_run(
+            &ws_url,
+            &config.token,
+            config,
+            manager,
+            node_id,
+            metrics,
+            state,
+        )
+        .await;
         match exit {
             WsExit::Disconnected => {
                 tracing::warn!(
@@ -163,10 +278,13 @@ async fn connect_and_run(
     manager: &Arc<Mutex<ForwarderManager>>,
     node_id: &str,
     metrics: &Arc<NodeMetrics>,
+    state: &WsControlState,
 ) -> WsExit {
     use futures_util::{SinkExt, StreamExt};
     use tokio_tungstenite::connect_async;
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let live_guard = WsLiveGuard::new(&state.ws_live);
 
     // Build the WebSocket handshake request from the URL. `IntoClientRequest`
     // (implemented for &str/String) generates ALL the standard handshake
@@ -276,22 +394,78 @@ async fn connect_and_run(
                                 "websocket: received config ({} listeners), applying",
                                 resp.listeners.len()
                             );
-                            let mut mgr = manager.lock().await;
-                            mgr.apply_config(&resp).await;
+                            let applied_seq = {
+                                let mut mgr = manager.lock().await;
+                                mgr.apply_config(&resp).await;
+                                // node-v1.3.2 (N10/N15): clear LAST_ETAG and advance seq
+                                // synchronously BEFORE releasing `manager.lock()` so no
+                                // concurrent HTTP poll can get a stale 304 or revert rules.
+                                let seq = poller::record_ws_snapshot_applied();
+                                state.mark_config_ok();
+                                state.clear_mismatch_until();
+                                live_guard.set_live();
+                                seq
+                            };
+                            poller::save_cache_for_seq(&resp, applied_seq).await;
                             tracing::info!("websocket: config applied");
                         } else if text.contains("config_changed") {
                             tracing::info!("websocket: config_changed received, re-fetching");
                             match poller::fetch_config(config).await {
-                                poller::FetchResult::Ok(resp) => {
-                                    let mut mgr = manager.lock().await;
-                                    mgr.apply_config(&resp).await;
-                                    tracing::info!("websocket: config applied after config_changed");
+                                poller::FetchResult::Ok {
+                                    config: resp,
+                                    seq,
+                                    etag,
+                                } => {
+                                    let applied_seq = {
+                                        let mut mgr = manager.lock().await;
+                                        if let Some(s) = poller::try_begin_http_apply(seq, etag) {
+                                            mgr.apply_config(&resp).await;
+                                            state.mark_config_ok();
+                                            state.clear_mismatch_until();
+                                            Some(s)
+                                        } else {
+                                            tracing::debug!(
+                                                seq,
+                                                "websocket: skipping stale config_changed HTTP fetch"
+                                            );
+                                            None
+                                        }
+                                    };
+                                    if let Some(s) = applied_seq {
+                                        poller::save_cache_for_seq(&resp, s).await;
+                                        tracing::info!("websocket: config applied after config_changed");
+                                    }
+                                }
+                                poller::FetchResult::NotModified => {
+                                    state.mark_config_ok();
+                                    state.clear_mismatch_until();
+                                    tracing::debug!(
+                                        "websocket: config_changed fetch returned 304 Not Modified"
+                                    );
+                                }
+                                poller::FetchResult::Stale => {
+                                    tracing::debug!(
+                                        "websocket: config_changed fetch superseded by newer snapshot"
+                                    );
                                 }
                                 poller::FetchResult::ProtocolMismatch => {
-                                    tracing::warn!("websocket: config fetch returned protocol mismatch; keeping cached config");
+                                    let already = state.set_mismatch_until(
+                                        std::time::Instant::now()
+                                            + Duration::from_secs(poller::MISMATCH_BACKOFF_SECS),
+                                    );
+                                    if !already {
+                                        tracing::warn!(
+                                            "websocket: config fetch returned protocol mismatch; backing off {}s",
+                                            poller::MISMATCH_BACKOFF_SECS
+                                        );
+                                    }
                                 }
                                 poller::FetchResult::Transient => {
-                                    tracing::warn!("websocket: config fetch failed transiently; keeping cached config");
+                                    state.clear_mismatch_until();
+                                    state.clear_config_ok();
+                                    tracing::warn!(
+                                        "websocket: config fetch failed transiently; cleared config_ok to retry on next 10s tick"
+                                    );
                                 }
                             }
                         } else if let Some(rm) =
@@ -567,10 +741,19 @@ mod tests {
             metrics.clone(),
         )));
         let url = super::derive_ws_url(&config.panel_url);
+        let ws_state = super::WsControlState::new();
 
         let exit = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            connect_and_run(&url, &config.token, &config, &manager, "n1", &metrics),
+            connect_and_run(
+                &url,
+                &config.token,
+                &config,
+                &manager,
+                "n1",
+                &metrics,
+                &ws_state,
+            ),
         )
         .await
         .expect("connect must give up on its own, not hang");
@@ -578,5 +761,125 @@ mod tests {
             WsExit::Error(msg) => assert!(msg.contains("no handshake"), "unexpected error: {msg}"),
             _ => panic!("expected a timeout error"),
         }
+        assert!(!ws_state.is_live());
+    }
+
+    /// node-v1.3.2 (N15): `ws_live` MUST remain `false` right after WS upgrade
+    /// until the first config snapshot is received & applied, then flip to `true`,
+    /// and immediately reset to `false` via RAII Drop when the WS closes.
+    #[tokio::test]
+    async fn ws_live_activates_only_after_initial_snapshot_and_resets_on_disconnect() {
+        use super::{connect_and_run, WsControlState, WsExit};
+        use crate::config::NodeConfig;
+        use crate::forwarder::ForwarderManager;
+        use crate::reporter::{ConnectionTracker, NodeMetrics, TrafficCounter};
+        use futures_util::SinkExt;
+        use std::sync::Arc;
+        use tokio::sync::{oneshot, Mutex};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (upgraded_tx, upgraded_rx) = oneshot::channel::<()>();
+        let (send_snap_tx, send_snap_rx) = oneshot::channel::<()>();
+        let (close_tx, close_rx) = oneshot::channel::<()>();
+
+        tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+            let _ = upgraded_tx.send(());
+            let _ = send_snap_rx.await;
+            ws.send(Message::Text(r#"{"listeners":[]}"#.into()))
+                .await
+                .unwrap();
+            let _ = close_rx.await;
+            let _ = ws.close(None).await;
+        });
+
+        let config = NodeConfig {
+            panel_url: format!("http://{addr}"),
+            token: "t".into(),
+            poll_interval: 10,
+            network_interface: "auto".into(),
+            listen_ipv4: "0.0.0.0".into(),
+            listen_ipv6: "::".into(),
+            outbound_interface: "auto".into(),
+            outbound_bind_ipv4: None,
+            shutdown_drain_secs: 5,
+        };
+        let metrics = Arc::new(NodeMetrics::new(&config.network_interface));
+        let manager = Arc::new(Mutex::new(ForwarderManager::new(
+            Arc::new(TrafficCounter::new()),
+            Arc::new(ConnectionTracker::new()),
+            metrics.clone(),
+        )));
+        let ws_state = Arc::new(WsControlState::new());
+        let ws_state_c = ws_state.clone();
+        let url = super::derive_ws_url(&config.panel_url);
+
+        let client_task = tokio::spawn(async move {
+            connect_and_run(
+                &url,
+                &config.token,
+                &config,
+                &manager,
+                "n1",
+                &metrics,
+                &ws_state_c,
+            )
+            .await
+        });
+
+        // 1. Handshake upgraded, but no initial config snapshot sent yet -> `ws_live` MUST be false!
+        upgraded_rx.await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            !ws_state.is_live(),
+            "ws_live must stay false before the initial config snapshot arrives"
+        );
+        assert!(ws_state.last_config_ok().is_none());
+
+        // 2. Deliver initial config snapshot -> `ws_live` becomes true and `last_config_ok` is set.
+        send_snap_tx.send(()).unwrap();
+        for _ in 0..40 {
+            if ws_state.is_live() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        assert!(ws_state.is_live());
+        assert!(ws_state.last_config_ok().is_some());
+
+        // 3. Server closes WS -> `connect_and_run` exits and RAII guard resets `ws_live` to false!
+        close_tx.send(()).unwrap();
+        let exit = tokio::time::timeout(std::time::Duration::from_secs(3), client_task)
+            .await
+            .expect("ws client must exit on server close")
+            .unwrap();
+        assert!(matches!(exit, WsExit::Disconnected));
+        assert!(
+            !ws_state.is_live(),
+            "WsLiveGuard must reset ws_live = false immediately upon disconnect"
+        );
+    }
+
+    #[test]
+    fn ws_control_state_tracks_config_ok_and_shared_mismatch_backoff() {
+        let st = super::WsControlState::new();
+        assert!(st.last_config_ok().is_none());
+        assert!(st.mismatch_until().is_none());
+
+        st.mark_config_ok();
+        assert!(st.last_config_ok().is_some());
+        st.clear_config_ok();
+        assert!(st.last_config_ok().is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+        assert!(!st.set_mismatch_until(deadline));
+        assert!(st.set_mismatch_until(deadline));
+        assert_eq!(st.mismatch_until(), Some(deadline));
+        assert!(st.clear_mismatch_until());
+        assert!(!st.clear_mismatch_until());
+        assert!(st.mismatch_until().is_none());
     }
 }

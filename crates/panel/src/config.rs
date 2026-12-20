@@ -15,7 +15,7 @@ const INSECURE_JWT_SECRET: &str = "change-me-jwt-secret";
 /// Overridable at runtime via the `APP_VERSION` env var — used by CI to inject
 /// the version into the Docker image without rebuilding. If the env var is
 /// unset, the compiled-in default below is used.
-const COMPILED_APP_VERSION: &str = "1.3.4";
+const COMPILED_APP_VERSION: &str = "1.3.5";
 
 /// Resolve the effective app version: the `APP_VERSION` env var if set,
 /// otherwise the compiled-in default. Cached for the process lifetime.
@@ -25,6 +25,36 @@ pub fn app_version() -> &'static str {
         std::env::var("APP_VERSION").unwrap_or_else(|_| COMPILED_APP_VERSION.to_string())
     })
 }
+
+/// v1.3.5: SQLite `PRAGMA synchronous` durability level (`SQLITE_SYNCHRONOUS`).
+/// Defaults to `Normal` (recommended for WAL mode); `Full` forces an extra fsync on every commit.
+#[derive(Debug, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SqliteSynchronous {
+    #[default]
+    Normal,
+    Full,
+}
+
+impl SqliteSynchronous {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Full => "full",
+        }
+    }
+
+    pub fn to_sqlx(self) -> sqlx::sqlite::SqliteSynchronous {
+        match self {
+            Self::Normal => sqlx::sqlite::SqliteSynchronous::Normal,
+            Self::Full => sqlx::sqlite::SqliteSynchronous::Full,
+        }
+    }
+}
+
+/// v1.3.5: default and maximum retention days for offline `node_status:*` records (`NODE_STATUS_RETENTION_DAYS`).
+pub const DEFAULT_NODE_STATUS_RETENTION_DAYS: u64 = 30;
+pub const MAX_NODE_STATUS_RETENTION_DAYS: u64 = 3650;
 
 #[derive(Debug, Deserialize, Clone)]
 pub struct Config {
@@ -56,6 +86,10 @@ pub struct Config {
     /// blocks node status or forwarding.
     pub geoip_enabled: bool,
     pub geoip_cache_ttl: u64,
+    /// v1.3.5: SQLite WAL synchronous level (`normal` or `full`, default `normal`).
+    pub sqlite_synchronous: SqliteSynchronous,
+    /// v1.3.5: auto-prune offline node records older than N days (`0` = disabled, default `30`, max `3650`).
+    pub node_status_retention_days: u64,
 }
 
 impl Config {
@@ -81,6 +115,13 @@ impl Config {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(604_800); // 7 days
+                                 // v1.3.5: parse SQLITE_SYNCHRONOUS and NODE_STATUS_RETENTION_DAYS at config load time
+                                 // so database init and background sweepers never read process-global env vars directly.
+        let sqlite_synchronous =
+            parse_sqlite_synchronous(std::env::var("SQLITE_SYNCHRONOUS").ok().as_deref());
+        let node_status_retention_days = parse_node_status_retention_days(
+            std::env::var("NODE_STATUS_RETENTION_DAYS").ok().as_deref(),
+        );
 
         let cfg = Self {
             database_path,
@@ -92,6 +133,8 @@ impl Config {
             cors_origins,
             geoip_enabled,
             geoip_cache_ttl,
+            sqlite_synchronous,
+            node_status_retention_days,
         };
         cfg.validate();
         cfg
@@ -159,9 +202,59 @@ fn parse_geoip_enabled(raw: Option<String>) -> bool {
     }
 }
 
+/// v1.3.5: parse `SQLITE_SYNCHRONOUS` (case-insensitive `normal` / `full`, default `normal`).
+/// Invalid values log a warning and fall back to `normal` (never `off`, which risks DB corruption).
+pub(crate) fn parse_sqlite_synchronous(raw: Option<&str>) -> SqliteSynchronous {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SqliteSynchronous::Normal;
+    };
+    if trimmed.eq_ignore_ascii_case("normal") {
+        SqliteSynchronous::Normal
+    } else if trimmed.eq_ignore_ascii_case("full") {
+        SqliteSynchronous::Full
+    } else {
+        tracing::warn!(
+            "SQLITE_SYNCHRONOUS={:?} is invalid (expected 'normal' or 'full'); falling back to 'normal'",
+            trimmed
+        );
+        SqliteSynchronous::Normal
+    }
+}
+
+/// v1.3.5: parse `NODE_STATUS_RETENTION_DAYS` (`0` disables pruning; clamped to `<= 3650` days).
+pub(crate) fn parse_node_status_retention_days(raw: Option<&str>) -> u64 {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_NODE_STATUS_RETENTION_DAYS;
+    };
+    match trimmed.parse::<u64>() {
+        Ok(d) if d > MAX_NODE_STATUS_RETENTION_DAYS => {
+            tracing::warn!(
+                "NODE_STATUS_RETENTION_DAYS={} exceeds max {}; clamping to {}",
+                d,
+                MAX_NODE_STATUS_RETENTION_DAYS,
+                MAX_NODE_STATUS_RETENTION_DAYS
+            );
+            MAX_NODE_STATUS_RETENTION_DAYS
+        }
+        Ok(d) => d,
+        Err(_) => {
+            tracing::warn!(
+                "NODE_STATUS_RETENTION_DAYS={:?} is invalid; falling back to {}",
+                trimmed,
+                DEFAULT_NODE_STATUS_RETENTION_DAYS
+            );
+            DEFAULT_NODE_STATUS_RETENTION_DAYS
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{jwt_secret_problem, parse_geoip_enabled, INSECURE_JWT_SECRET};
+    use super::{
+        jwt_secret_problem, parse_geoip_enabled, parse_node_status_retention_days,
+        parse_sqlite_synchronous, SqliteSynchronous, DEFAULT_NODE_STATUS_RETENTION_DAYS,
+        INSECURE_JWT_SECRET, MAX_NODE_STATUS_RETENTION_DAYS,
+    };
 
     /// v1.2.12: a short JWT_SECRET is brute-forceable offline from any issued
     /// token, so the panel must refuse it — not only the empty/placeholder case.
@@ -201,5 +294,79 @@ mod tests {
         // A typo must NOT silently disable GeoIP (default-on intent).
         assert!(parse_geoip_enabled(Some("ttru".into())));
         assert!(parse_geoip_enabled(Some("".into())));
+    }
+
+    /// v1.3.5: verify SQLITE_SYNCHRONOUS parsing is case-insensitive and safely falls back to Normal.
+    #[test]
+    fn sqlite_synchronous_truth_table() {
+        assert_eq!(parse_sqlite_synchronous(None), SqliteSynchronous::Normal);
+        assert_eq!(
+            parse_sqlite_synchronous(Some("")),
+            SqliteSynchronous::Normal
+        );
+        assert_eq!(
+            parse_sqlite_synchronous(Some("  ")),
+            SqliteSynchronous::Normal
+        );
+        assert_eq!(
+            parse_sqlite_synchronous(Some("normal")),
+            SqliteSynchronous::Normal
+        );
+        assert_eq!(
+            parse_sqlite_synchronous(Some("NORMAL")),
+            SqliteSynchronous::Normal
+        );
+        assert_eq!(
+            parse_sqlite_synchronous(Some("Full")),
+            SqliteSynchronous::Full
+        );
+        assert_eq!(
+            parse_sqlite_synchronous(Some("  FULL  ")),
+            SqliteSynchronous::Full
+        );
+        // Unsafe `off` or typos fall back to `Normal`.
+        assert_eq!(
+            parse_sqlite_synchronous(Some("off")),
+            SqliteSynchronous::Normal
+        );
+        assert_eq!(
+            parse_sqlite_synchronous(Some("0")),
+            SqliteSynchronous::Normal
+        );
+        assert_eq!(
+            parse_sqlite_synchronous(Some("bogus")),
+            SqliteSynchronous::Normal
+        );
+    }
+
+    /// v1.3.5: verify NODE_STATUS_RETENTION_DAYS default, 0 opt-out, clamping, and invalid fallback.
+    #[test]
+    fn node_status_retention_days_truth_table() {
+        assert_eq!(
+            parse_node_status_retention_days(None),
+            DEFAULT_NODE_STATUS_RETENTION_DAYS
+        );
+        assert_eq!(
+            parse_node_status_retention_days(Some("")),
+            DEFAULT_NODE_STATUS_RETENTION_DAYS
+        );
+        assert_eq!(parse_node_status_retention_days(Some("0")), 0);
+        assert_eq!(parse_node_status_retention_days(Some("15")), 15);
+        assert_eq!(
+            parse_node_status_retention_days(Some("3650")),
+            MAX_NODE_STATUS_RETENTION_DAYS
+        );
+        assert_eq!(
+            parse_node_status_retention_days(Some("999999")),
+            MAX_NODE_STATUS_RETENTION_DAYS
+        );
+        assert_eq!(
+            parse_node_status_retention_days(Some("-5")),
+            DEFAULT_NODE_STATUS_RETENTION_DAYS
+        );
+        assert_eq!(
+            parse_node_status_retention_days(Some("abc")),
+            DEFAULT_NODE_STATUS_RETENTION_DAYS
+        );
     }
 }

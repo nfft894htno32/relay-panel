@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, type ReactNode, type RefObject } from 'react';
 import { upgradeIconShift, UPGRADE_COL_CLASS, UPGRADE_OBSTACLE_ATTR, type Box } from './upgradeAlign';
 
 const box = (el: Element): Box => {
@@ -11,6 +11,8 @@ interface Props {
   rowRef: RefObject<HTMLElement | null>;
   /** The element holding the table(s) whose 节点更新 column to line up with. */
   tablesRef: RefObject<HTMLElement | null>;
+  /** v1.3.5: layout dependency token; changes schedule an rAF measurement. */
+  layoutKey?: unknown;
   children: ReactNode;
 }
 
@@ -21,11 +23,13 @@ interface Props {
  * that is not possible (see upgradeIconShift) the shift is 0 and the child just
  * stays at its place in the row, so the button is always reachable.
  */
-export function UpgradeSlot({ rowRef, tablesRef, children }: Props) {
+export function UpgradeSlot({ rowRef, tablesRef, layoutKey, children }: Props) {
   const slotRef = useRef<HTMLSpanElement>(null);
   // The shift currently applied, to read the un-shifted position back out of
   // getBoundingClientRect (which includes the transform).
   const appliedRef = useRef(0);
+  const rafRef = useRef<number | null>(null);
+  const didMountRef = useRef(false);
 
   const measure = useCallback(() => {
     const slot = slotRef.current;
@@ -58,28 +62,53 @@ export function UpgradeSlot({ rowRef, tablesRef, children }: Props) {
     }
   }, [rowRef, tablesRef]);
 
-  // Every render: the poll replaces rows, which can change column widths.
-  useLayoutEffect(() => { measure(); });
+  const cancelScheduled = useCallback(() => {
+    if (rafRef.current !== null) {
+      window.cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+  }, []);
 
-  // Passive, not layout: a parent's ref is attached after this child's layout
-  // effects run, so on the first mount the row is only reachable from here.
+  // v1.3.5: coalesce post-mount layoutKey updates, ResizeObserver, resize, and
+  // scroll events into a single animation frame to avoid forced synchronous layouts.
+  const schedule = useCallback(() => {
+    if (rafRef.current !== null) return;
+    rafRef.current = window.requestAnimationFrame(() => {
+      rafRef.current = null;
+      measure();
+    });
+  }, [measure]);
+
+  // Passive on mount (parent refs attach after child layout effects), synchronous
+  // inside this first effect pass so initial alignment has zero flicker; subsequent
+  // observer/resize/scroll updates coalesce through schedule().
   useEffect(() => {
     measure();
     const row = rowRef.current;
     const tables = tablesRef.current;
-    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
+    const ro = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(schedule);
     if (row) ro?.observe(row);
     if (tables) ro?.observe(tables);
-    window.addEventListener('resize', measure);
+    window.addEventListener('resize', schedule);
     // scroll does not bubble: the capture phase catches the table's own
     // horizontal scrolling from out here.
-    tables?.addEventListener('scroll', measure, true);
+    tables?.addEventListener('scroll', schedule, true);
     return () => {
+      cancelScheduled();
+      didMountRef.current = false;
       ro?.disconnect();
-      window.removeEventListener('resize', measure);
-      tables?.removeEventListener('scroll', measure, true);
+      window.removeEventListener('resize', schedule);
+      tables?.removeEventListener('scroll', schedule, true);
     };
-  }, [measure, rowRef, tablesRef]);
+  }, [measure, schedule, cancelScheduled, rowRef, tablesRef]);
+
+  useEffect(() => {
+    if (!didMountRef.current) {
+      didMountRef.current = true;
+      return;
+    }
+    schedule();
+  }, [layoutKey, schedule]);
 
   return (
     <span ref={slotRef} style={{ display: 'inline-flex', alignItems: 'center' }}>

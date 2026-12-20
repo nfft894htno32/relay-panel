@@ -45,7 +45,7 @@ cd / 2>/dev/null || true
 
 # Bump this when releasing a new version. The binary is downloaded from
 # GitHub Releases assets.
-SCRIPT_VERSION="1.3.1"
+SCRIPT_VERSION="1.3.2"
 REPO="nfft894htno32/relay-panel"
 
 GREEN='\033[0;32m'
@@ -782,13 +782,34 @@ if [ ! -f "$ENV_FILE" ]; then
 # 0 = no wait (the traffic report still runs). Default 5, maximum 60.
 #   SHUTDOWN_DRAIN_SECS=5
 
-# ── v1.2.6: UDP session limit ──
-# Every UDP client address holds one socket until it has been idle for 60 s.
-# New sessions beyond this many (all rules together) are refused, so a flood of
-# forged source addresses cannot use up the node's file descriptors and stop
-# every rule. Default: half the file-descriptor limit (32768 with this
-# service's LimitNOFILE=65536). Raise both for very busy UDP forwarding.
+# ── v1.2.6 / node-v1.3.2: UDP session limit & multi-socket scaling ──
+# Every UDP client address holds one socket (~64 KiB userspace buffer overhead)
+# until it has been idle for 60 s. New sessions beyond this many (all rules
+# together) are refused, so a flood of forged source addresses cannot use up the
+# node's file descriptors and stop every rule. Default: half the file-descriptor
+# limit (32768 with this service's LimitNOFILE=65536). Lower on small-memory VPS;
+# raise both UDP_MAX_SESSIONS and LimitNOFILE for very busy UDP forwarding.
 #   UDP_MAX_SESSIONS=32768
+#
+# Inbound UDP sockets bound per address family via Linux SO_REUSEPORT so the
+# kernel distributes high-PPS UDP traffic across CPU cores. Accepts 1..=16 or
+# "auto" (CPU core count, clamped to 1..=16). Default 1 (SO_REUSEPORT disabled).
+#   UDP_LISTENER_SOCKETS=1
+
+# ── node-v1.3.2: control-channel & TCP/SNI stability tuning ──
+# Relaxed HTTP /api/v1/node/config poll interval (seconds) while the WebSocket
+# control channel is live (uses ETag / 304 Not Modified; falls back to
+# POLL_INTERVAL immediately on WS disconnect). Set 0 to disable relaxation.
+#   CONFIG_POLL_INTERVAL_WS_SECS=60
+#
+# TCP idle & outbound dial tuning:
+#   TCP_HALF_CLOSE_IDLE_SECS=60       # half-closed TCP idle timeout (0 = off)
+#   TCP_IDLE_TIMEOUT_SECS=0           # full bidirectional TCP idle timeout (0 = off)
+#   TCP_CONNECT_TIMEOUT_SECS=5        # outbound TCP connect & initial write timeout (1..=30)
+#   TCP_HAPPY_EYEBALLS_DELAY_MS=250   # dual-stack stagger in ms (0 = serial)
+#
+# Max concurrent fallback connections per shared SNI TCP port (0 = unlimited):
+#   SNI_FALLBACK_MAX_CONNECTIONS=0
 ENVEOF
     chmod 600 "$ENV_FILE"
 fi

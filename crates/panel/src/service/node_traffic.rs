@@ -57,9 +57,17 @@ impl TrafficDirection {
     }
 }
 
+/// v1.3.5: Guard returned by [`NodeTrafficLocks::lock`]. Retains a `Weak` pointer to the
+/// underlying `Mutex<()>` so [`NodeTrafficLocks::remove_if_uncontended`] can verify exact map-entry
+/// identity and absence of queued waiters without `unsafe` or raw-pointer ABA hazards.
+pub struct NodeTrafficGuard {
+    _guard: OwnedMutexGuard<()>,
+    weak: std::sync::Weak<Mutex<()>>,
+}
+
 /// Lightweight per-`node_key` async mutex pool stored on `AppState` to serialize
 /// concurrent KVS read-modify-write cycles between `report_status` heartbeats,
-/// admin quota edits/resets, and scheduled billing-day resets.
+/// admin quota edits/resets, node deletions, and scheduled billing-day resets.
 #[derive(Clone, Default)]
 pub struct NodeTrafficLocks {
     inner: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
@@ -70,18 +78,45 @@ impl NodeTrafficLocks {
         Self::default()
     }
 
-    pub async fn lock(&self, node_key: &str) -> OwnedMutexGuard<()> {
-        let entry = {
+    pub async fn lock(&self, node_key: &str) -> NodeTrafficGuard {
+        let (entry, weak) = {
             let mut map = self.inner.lock().await;
-            map.entry(node_key.to_string())
+            let arc = map
+                .entry(node_key.to_string())
                 .or_insert_with(|| Arc::new(Mutex::new(())))
-                .clone()
+                .clone();
+            let weak = Arc::downgrade(&arc);
+            (arc, weak)
         };
-        entry.lock_owned().await
+        let guard = entry.lock_owned().await;
+        NodeTrafficGuard {
+            _guard: guard,
+            weak,
+        }
     }
 
-    pub async fn remove(&self, node_key: &str) {
-        self.inner.lock().await.remove(node_key);
+    /// v1.3.5: Remove `node_key` from the lock table ONLY while `guard` is still held AND no other
+    /// task has cloned the same `Arc<Mutex<()>>` (`strong_count == 2`: 1 in map + 1 in `guard`).
+    ///
+    /// If another task is already parked in `lock()`, `strong_count >= 3`, so the entry stays in
+    /// the map and any third arriving caller queues on the SAME `Arc<Mutex<()>>` instead of minting
+    /// a second mutex and violating mutual exclusion.
+    pub async fn remove_if_uncontended(&self, node_key: &str, guard: &NodeTrafficGuard) -> bool {
+        let mut map = self.inner.lock().await;
+        if let Some(existing) = map.get(node_key) {
+            if std::ptr::eq(Arc::as_ptr(existing), guard.weak.as_ptr())
+                && Arc::strong_count(existing) == 2
+            {
+                map.remove(node_key);
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn tracked_len(&self) -> usize {
+        self.inner.lock().await.len()
     }
 }
 
@@ -334,9 +369,11 @@ impl NodeTrafficRecord {
             warn_thresholds: self.warn_thresholds.clone(),
             reset_day: self.reset_day,
             last_reset_at: self.last_reset_at.clone(),
-            next_reset_date: self
-                .reset_day
-                .map(|d| next_reset_date(today_local, d).format("%Y-%m-%d").to_string()),
+            next_reset_date: self.reset_day.map(|d| {
+                next_reset_date(today_local, d)
+                    .format("%Y-%m-%d")
+                    .to_string()
+            }),
             usage_percent: self.usage_percent(),
             notified_thresholds: self.notified_thresholds.clone(),
             notified_exhausted: self.notified_exhausted,
@@ -561,7 +598,9 @@ impl NodeTrafficRecord {
             .warn_thresholds
             .iter()
             .copied()
-            .filter(|&t| reached_threshold(used, total, t) && !self.notified_thresholds.contains(&t))
+            .filter(|&t| {
+                reached_threshold(used, total, t) && !self.notified_thresholds.contains(&t)
+            })
             .collect();
 
         if crossed.is_empty() {
@@ -623,6 +662,7 @@ pub async fn all_records<R: KvsRepository + ?Sized>(
 }
 
 /// Delete every `node_traffic:*` row belonging to `group_id` (both per-node and legacy keys).
+#[allow(dead_code)]
 pub async fn remove_group_records<R: KvsRepository + ?Sized>(
     db: &R,
     group_id: i64,
@@ -731,15 +771,27 @@ pub fn format_alert_message(
 /// `report_status` nor admin API calls ever block on external Telegram/SMTP latency.
 pub fn spawn_alert_delivery(state: AppState, cfg: NotifyConfig, ctx: TrafficAlertContext) {
     tokio::spawn(async move {
-        let label = crate::service::node_labels::all_labels(state.db.as_ref())
+        // v1.3.5: O(1) point lookup for this node's label instead of scanning all `node_label:*` rows.
+        let label = state
+            .db
+            .get(&format!(
+                "{}{}",
+                crate::service::node_labels::LABEL_PREFIX,
+                ctx.node_key
+            ))
             .await
             .ok()
-            .and_then(|m| m.get(&ctx.node_key).cloned());
+            .flatten()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let (event, subject, body) = format_alert_message(&ctx, label.as_deref());
         let report = notify::send_all(&cfg, subject, &body).await;
         notify::record_report(state.db.as_ref(), event, Some(&ctx.node_key), &report).await;
         if let Some(Err(e)) = &report.telegram {
-            tracing::error!("node-traffic: {} {event} telegram failed: {e}", ctx.node_key);
+            tracing::error!(
+                "node-traffic: {} {event} telegram failed: {e}",
+                ctx.node_key
+            );
         }
         if let Some(Err(e)) = &report.email {
             tracing::error!("node-traffic: {} {event} email failed: {e}", ctx.node_key);
@@ -750,10 +802,24 @@ pub fn spawn_alert_delivery(state: AppState, cfg: NotifyConfig, ctx: TrafficAler
     });
 }
 
-/// Called from `POST /api/v1/node/report_status` after persisting the status snapshot.
-/// Best-effort: database errors are logged and never fail the status report.
+/// v1.3.5: In-flight traffic state prepared under `NodeTrafficLocks` before `apply_status_report`.
+/// Holds `guard` across the database transaction so concurrent admin edits/resets cannot interleave
+/// between `load_record` and `apply_status_report` commit.
+pub struct PreparedStatusTraffic {
+    guard: NodeTrafficGuard,
+    /// `(kvs_key, serialized_record_json)` to write inside `apply_status_report`, or `None` if unchanged / degraded.
+    pub traffic_write: Option<(String, String)>,
+    pending_alert: Option<(NotifyConfig, TrafficAlertContext)>,
+}
+
+/// v1.3.5: Phase 1 of status-report NIC traffic accounting.
+///
+/// Acquires the per-node lock, computes NIC deltas + monthly resets, and evaluates quota thresholds
+/// in memory first (`evaluate_alert(false)`), reading `notify:config` from KVS ONLY when a new
+/// threshold or exhaustion transition actually occurred. If `load_record` fails, degrades gracefully
+/// (`traffic_write = None`) without blocking `node_status` or `node_metrics_history` persistence.
 #[allow(clippy::too_many_arguments)]
-pub async fn on_status_report(
+pub async fn prepare_status_report(
     state: &AppState,
     group_name: &str,
     node_key: &str,
@@ -761,20 +827,24 @@ pub async fn on_status_report(
     boot_download_bytes: Option<u64>,
     network_interface: Option<&str>,
     status_json: &str,
-) {
+) -> PreparedStatusTraffic {
     let now_local = Local::now();
     let now_utc = now_local.with_timezone(&Utc);
     let today_local = now_local.date_naive();
     let tz_offset = *now_local.offset();
 
-    let _guard = state.node_traffic_locks.lock(node_key).await;
+    let guard = state.node_traffic_locks.lock(node_key).await;
 
     let mut record = match load_record(state.db.as_ref(), node_key).await {
         Ok(Some(r)) => r,
         Ok(None) => NodeTrafficRecord::default(),
         Err(e) => {
-            tracing::warn!("node-traffic: load {node_key} failed: {e}");
-            return;
+            tracing::warn!("node-traffic: load {node_key} failed (degrading traffic write): {e}");
+            return PreparedStatusTraffic {
+                guard,
+                traffic_write: None,
+                pending_alert: None,
+            };
         }
     };
 
@@ -782,47 +852,72 @@ pub async fn on_status_report(
     let sample_changed =
         record.apply_nic_sample(boot_upload_bytes, boot_download_bytes, network_interface);
 
-    let mut pending_delivery: Option<(NotifyConfig, TrafficAlert, Option<String>)> = None;
+    let mut pending_alert: Option<(NotifyConfig, TrafficAlertContext)> = None;
     let mut alert_marked = false;
-    if record.total_bytes > 0 {
+    // v1.3.5: pure in-memory pre-check skips reading `notify:config` on 99.9% of heartbeats.
+    if record.total_bytes > 0 && record.evaluate_alert(false).is_some() {
         let raw_cfg = state.db.get(notify::NOTIFY_CONFIG_KEY).await.ok().flatten();
         let cfg = NotifyConfig::from_json(raw_cfg.as_deref());
         if cfg.any_channel_enabled() && cfg.notify_traffic {
             if let Some(alert) = record.evaluate_alert(true) {
                 alert_marked = true;
-                let next_reset = record
-                    .reset_day
-                    .map(|d| next_reset_date(today_local, d).format("%Y-%m-%d").to_string());
-                pending_delivery = Some((cfg, alert, next_reset));
+                let next_reset = record.reset_day.map(|d| {
+                    next_reset_date(today_local, d)
+                        .format("%Y-%m-%d")
+                        .to_string()
+                });
+                pending_alert = Some((
+                    cfg,
+                    TrafficAlertContext {
+                        group_name: group_name.to_string(),
+                        node_key: node_key.to_string(),
+                        status_json: status_json.to_string(),
+                        direction: record.direction,
+                        reset_day: record.reset_day,
+                        next_reset,
+                        alert,
+                    },
+                ));
             }
         }
     }
 
-    if reset_applied || sample_changed || alert_marked {
-        if let Err(e) = save_record(state.db.as_ref(), node_key, &record).await {
-            tracing::warn!("node-traffic: save {node_key} failed: {e}");
-            return;
+    let traffic_write = if reset_applied || sample_changed || alert_marked {
+        match serde_json::to_string(&record) {
+            Ok(json) => Some((traffic_key(node_key), json)),
+            Err(e) => {
+                tracing::warn!("node-traffic: serialize {node_key} failed: {e}");
+                pending_alert = None;
+                None
+            }
         }
+    } else {
+        None
+    };
+
+    PreparedStatusTraffic {
+        guard,
+        traffic_write,
+        pending_alert,
     }
+}
 
-    let direction = record.direction;
-    let reset_day = record.reset_day;
-    drop(_guard);
+/// v1.3.5: Phase 2 of status-report NIC traffic accounting.
+///
+/// Releases the per-node lock after `apply_status_report` has finished and dispatches any pending
+/// quota alert ONLY when `committed == true` (so a rolled-back transaction never emits a false alert).
+pub fn finish_status_report(state: &AppState, prepared: PreparedStatusTraffic, committed: bool) {
+    let PreparedStatusTraffic {
+        guard,
+        traffic_write: _,
+        pending_alert,
+    } = prepared;
+    drop(guard);
 
-    if let Some((cfg, alert, next_reset)) = pending_delivery {
-        spawn_alert_delivery(
-            state.clone(),
-            cfg,
-            TrafficAlertContext {
-                group_name: group_name.to_string(),
-                node_key: node_key.to_string(),
-                status_json: status_json.to_string(),
-                direction,
-                reset_day,
-                next_reset,
-                alert,
-            },
-        );
+    if committed {
+        if let Some((cfg, ctx)) = pending_alert {
+            spawn_alert_delivery(state.clone(), cfg, ctx);
+        }
     }
 }
 
@@ -1092,29 +1187,17 @@ mod tests {
         };
 
         // Same day -> must NOT reset
-        assert!(!r.maybe_apply_monthly_reset_at(
-            jan31.with_timezone(&Utc),
-            jan31.date_naive(),
-            tz
-        ));
+        assert!(!r.maybe_apply_monthly_reset_at(jan31.with_timezone(&Utc), jan31.date_naive(), tz));
         assert_eq!(r.used_bytes(), 400 * GB);
 
         // Feb 27 (non-leap 2026) -> cycle start is still Jan 31 -> must NOT reset
         let feb27 = tz.with_ymd_and_hms(2026, 2, 27, 23, 0, 0).unwrap();
-        assert!(!r.maybe_apply_monthly_reset_at(
-            feb27.with_timezone(&Utc),
-            feb27.date_naive(),
-            tz
-        ));
+        assert!(!r.maybe_apply_monthly_reset_at(feb27.with_timezone(&Utc), feb27.date_naive(), tz));
         assert_eq!(r.used_bytes(), 400 * GB);
 
         // Feb 28 (clamped from 31) -> resets!
         let feb28 = tz.with_ymd_and_hms(2026, 2, 28, 0, 5, 0).unwrap();
-        assert!(r.maybe_apply_monthly_reset_at(
-            feb28.with_timezone(&Utc),
-            feb28.date_naive(),
-            tz
-        ));
+        assert!(r.maybe_apply_monthly_reset_at(feb28.with_timezone(&Utc), feb28.date_naive(), tz));
         assert_eq!(r.used_bytes(), 0);
         assert!(r.notified_thresholds.is_empty());
 
@@ -1190,5 +1273,72 @@ mod tests {
         assert!(body2.contains("1:n1 (IP: 1.2.3.4)"));
         assert!(body2.contains("仅出站"));
         assert!(body2.contains("手动重置"));
+    }
+
+    /// v1.3.5: verify `remove_if_uncontended` drops uncontended lock entries to prevent memory growth,
+    /// but refuses to drop an entry while a waiter is queued so a 3rd task cannot mint a parallel mutex.
+    #[tokio::test]
+    async fn remove_if_uncontended_preserves_mutual_exclusion_under_contention() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let locks = NodeTrafficLocks::new();
+
+        // 1. Uncontended removal cleans the HashMap entry immediately.
+        let g1 = locks.lock("7:n1").await;
+        assert_eq!(locks.tracked_len().await, 1);
+        assert!(locks.remove_if_uncontended("7:n1", &g1).await);
+        assert_eq!(locks.tracked_len().await, 0);
+        drop(g1);
+
+        // 2. Contended removal: Task A holds lock; Task B queues on lock; Task A calls remove_if_uncontended;
+        // Task C arrives immediately after Task A drops guard — Task B and Task C MUST NOT overlap!
+        let g_a = locks.lock("7:contended").await;
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+
+        let (b_queued_tx, b_queued_rx) = tokio::sync::oneshot::channel();
+        let locks_b = locks.clone();
+        let active_b = active.clone();
+        let max_b = max_concurrent.clone();
+        let task_b = tokio::spawn(async move {
+            let _ = b_queued_tx.send(());
+            let _g_b = locks_b.lock("7:contended").await;
+            let cur = active_b.fetch_add(1, Ordering::SeqCst) + 1;
+            max_b.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            active_b.fetch_sub(1, Ordering::SeqCst);
+        });
+
+        b_queued_rx.await.unwrap();
+        // Yield so Task B clones the Arc from the map and parks on `lock_owned().await`.
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Task B holds a strong ref (`strong_count == 3`), so removal MUST return false and keep the Arc.
+        assert!(!locks.remove_if_uncontended("7:contended", &g_a).await);
+        assert_eq!(locks.tracked_len().await, 1);
+        drop(g_a);
+
+        // Task C arrives while Task B is inside the critical section.
+        let locks_c = locks.clone();
+        let active_c = active.clone();
+        let max_c = max_concurrent.clone();
+        let task_c = tokio::spawn(async move {
+            let g_c = locks_c.lock("7:contended").await;
+            let cur = active_c.fetch_add(1, Ordering::SeqCst) + 1;
+            max_c.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            active_c.fetch_sub(1, Ordering::SeqCst);
+            assert!(locks_c.remove_if_uncontended("7:contended", &g_c).await);
+        });
+
+        task_b.await.unwrap();
+        task_c.await.unwrap();
+        assert_eq!(
+            max_concurrent.load(Ordering::SeqCst),
+            1,
+            "Task B and Task C must never hold the node lock simultaneously"
+        );
+        assert_eq!(locks.tracked_len().await, 0);
     }
 }

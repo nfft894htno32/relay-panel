@@ -1,4 +1,4 @@
-import { useState, useCallback, type ReactNode } from 'react';
+import { useState, useCallback, useMemo, type ReactNode } from 'react';
 import { zhCN, type Dict } from './zh-CN';
 import { enUS } from './en-US';
 import { I18nContext, type I18nContextValue, type Lang } from './context';
@@ -27,7 +27,8 @@ export function LanguageProvider({ children }: { children: ReactNode }) {
     return dictionaries[lang][key] ?? String(key);
   }, [lang]);
 
-  const value: I18nContextValue = { t, lang, setLang };
+  // v1.3.5: memoize context value so consumers do not re-render when LanguageProvider re-renders.
+  const value = useMemo<I18nContextValue>(() => ({ t, lang, setLang }), [t, lang, setLang]);
 
   return (
     <I18nContext.Provider value={value}>

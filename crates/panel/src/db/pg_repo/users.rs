@@ -37,10 +37,7 @@ impl UserRepository for PgRepository {
         Ok(row.map(|(p,)| p))
     }
 
-    async fn find_auth_state_by_id(
-        &self,
-        id: i64,
-    ) -> Result<Option<(i64, bool, bool)>, DbError> {
+    async fn find_auth_state_by_id(&self, id: i64) -> Result<Option<(i64, bool, bool)>, DbError> {
         let row: Option<(i64, bool, bool)> = sqlx::query_as(
             "SELECT token_version, must_change_password, admin FROM users WHERE id = $1",
         )

@@ -201,9 +201,7 @@ pub async fn run_migrations(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> 
 #[cfg(test)]
 mod tests {
     use crate::db::init::init_db;
-    use crate::db::repo::{
-        GroupRepository, ResourceScope, RuleProxyProtocol, RuleRepository,
-    };
+    use crate::db::repo::{GroupRepository, ResourceScope, RuleProxyProtocol, RuleRepository};
     use crate::db::sqlite_repo::SqliteRepository;
     use relay_shared::protocol::RuleTargetRequest;
 
@@ -293,7 +291,9 @@ mod tests {
         }
 
         // 2. Run full init_db (SCHEMA_SQL + run_migrations + foreign_keys=ON)
-        let pool = init_db(&url).await.expect("production DB must upgrade cleanly");
+        let pool = init_db(&url)
+            .await
+            .expect("production DB must upgrade cleanly");
         let repo = SqliteRepository::new(pool.clone());
 
         // 3. Existing group and rule survive with defaults populated
@@ -364,7 +364,11 @@ mod tests {
             .await
             .expect("insert SNI rule B on same port 443");
         assert_ne!(r1, r2);
-        let fetched_r1 = repo.find_rule_by_id(r1, &ResourceScope::All).await.unwrap().unwrap();
+        let fetched_r1 = repo
+            .find_rule_by_id(r1, &ResourceScope::All)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(fetched_r1.per_ip_upload_limit_mbps, 80);
         assert_eq!(fetched_r1.per_ip_download_limit_mbps, 80);
 

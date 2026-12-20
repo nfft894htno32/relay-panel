@@ -3,7 +3,7 @@
 RelayPanel end-to-end integration test.
 
 Verifies:
-  1. Login + JWT, user delete via /admin/users/{id}.
+  1. Login + JWT, forced password change, and /user/me profile check.
   2. Rules/groups created with uid from the caller's token (not hardcoded 1).
   3. Node authenticates via Authorization header (not query-string token).
   4. TCP + UDP traffic forwarded through the node AND counted.
@@ -17,6 +17,7 @@ Usage:  py tests\\e2e_test.py
 Requires: the panel/node binaries already built (cargo build).
 """
 
+import errno
 import json
 import os
 import socket
@@ -41,27 +42,93 @@ PANEL_BIN = os.path.join(PROJECT_ROOT, "target", "debug", "relay-panel.exe")
 NODE_BIN = os.path.join(PROJECT_ROOT, "target", "debug", "relay-node.exe")
 DB_PATH = os.path.join(PROJECT_ROOT, "data.db")
 
-# Test topology
-TCP_LISTEN_PORT = 19999
-UDP_LISTEN_PORT = 20000
-TCP_LISTEN_PORT_2 = 19999  # SAME port, different inbound group -> disambiguation
-UDP_ECHO_PORT = 9999
-TCP_ECHO_PORT = 8888
+def _pick_free_port(preferred, reserved, step=1, proto="tcp", ipv6=False):
+    """Return `preferred` if unused, else the next free port in 1024..=65535.
+
+    `proto` is "tcp", "udp", or "both". Always probes IPv4 (127.0.0.1, 0.0.0.0);
+    when `ipv6=True`, also probes IPv6 (::1, ::), ignoring EAFNOSUPPORT and
+    EADDRNOTAVAIL on hosts without IPv6. On Windows, SO_EXCLUSIVEADDRUSE is set
+    so overlapping 0.0.0.0/:: probes cannot bind over an existing listener.
+    """
+    if step == 0:
+        raise ValueError("step must be non-zero")
+    if proto == "tcp":
+        socktypes = (socket.SOCK_STREAM,)
+    elif proto == "udp":
+        socktypes = (socket.SOCK_DGRAM,)
+    elif proto == "both":
+        socktypes = (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+    else:
+        raise ValueError(f"unsupported proto: {proto!r}")
+
+    families = [(socket.AF_INET, ("127.0.0.1", "0.0.0.0"))]
+    if ipv6:
+        families.append((socket.AF_INET6, ("::1", "::")))
+    v6_unavailable = {errno.EAFNOSUPPORT, errno.EADDRNOTAVAIL}
+    v6_unavailable_win = {10047, 10049}  # WSAEAFNOSUPPORT, WSAEADDRNOTAVAIL
+
+    port = preferred
+    excl = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+    v6only = getattr(socket, "IPV6_V6ONLY", None)
+    while 1024 <= port <= 65535:
+        if port not in reserved:
+            ok = True
+            for family, hosts in families:
+                for socktype in socktypes:
+                    for host in hosts:
+                        s = None
+                        try:
+                            s = socket.socket(family, socktype)
+                            if family == socket.AF_INET6 and v6only is not None:
+                                s.setsockopt(socket.IPPROTO_IPV6, v6only, 1)
+                            if excl is not None:
+                                s.setsockopt(socket.SOL_SOCKET, excl, 1)
+                            s.bind((host, port))
+                        except OSError as e:
+                            if family == socket.AF_INET6 and (
+                                e.errno in v6_unavailable
+                                or getattr(e, "winerror", None) in v6_unavailable_win
+                            ):
+                                continue
+                            ok = False
+                            break
+                        finally:
+                            if s is not None:
+                                s.close()
+                    if not ok:
+                        break
+                if not ok:
+                    break
+            if ok:
+                reserved.add(port)
+                return port
+        port += step
+    raise RuntimeError("no free port found")
+
+
+_RESERVED_PORTS = set()
+
+# Test topology (uses preferred ports when free; shifts cleanly if a local daemon occupies one)
+TCP_LISTEN_PORT = _pick_free_port(19999, _RESERVED_PORTS)
+UDP_LISTEN_PORT = _pick_free_port(20000, _RESERVED_PORTS, proto="both")
+TCP_LISTEN_PORT_2 = TCP_LISTEN_PORT  # SAME port, different inbound group -> disambiguation
+UDP_ECHO_PORT = _pick_free_port(9999, _RESERVED_PORTS, step=-1, proto="both")
+TCP_ECHO_PORT = _pick_free_port(8888, _RESERVED_PORTS)
 
 # v0.1.2 new feature test ports
-TCPUDP_LISTEN_PORT = 20001   # one rule, both TCP and UDP
-DIRECT_TCP_PORT = 20002      # direct mode (no outbound group)
+TCPUDP_LISTEN_PORT = _pick_free_port(20001, _RESERVED_PORTS, proto="both")   # one rule, both TCP and UDP
+DIRECT_TCP_PORT = _pick_free_port(20002, _RESERVED_PORTS)      # direct mode (no outbound group)
 
 # node-v1.2.8: clients reach the node over IPv4, the target listens on ::1
-TCP6_LISTEN_PORT = 20003
-UDP6_LISTEN_PORT = 20004
-TCP6_ECHO_PORT = 8889
-UDP6_ECHO_PORT = 9998
+TCP6_LISTEN_PORT = _pick_free_port(20003, _RESERVED_PORTS, proto="tcp", ipv6=True)
+UDP6_LISTEN_PORT = _pick_free_port(20004, _RESERVED_PORTS, proto="udp", ipv6=True)
+TCP6_ECHO_PORT = _pick_free_port(8889, _RESERVED_PORTS, proto="tcp", ipv6=True)
+UDP6_ECHO_PORT = _pick_free_port(9998, _RESERVED_PORTS, step=-1, proto="udp", ipv6=True)
 
 # panel 1.2.15 / node 1.2.9: PROXY protocol through two rules on one node
-PP_A_PORT = 20005      # sends v2 to PP_B_PORT
-PP_B_PORT = 20006      # accepts it, sends v1 to the header-echo target
-PP_TARGET_PORT = 8890  # answers with the header line it received, then the data
+PP_A_PORT = _pick_free_port(20005, _RESERVED_PORTS)      # sends v2 to PP_B_PORT
+PP_B_PORT = _pick_free_port(20006, _RESERVED_PORTS)      # accepts it, sends v1 to the header-echo target
+PP_TARGET_PORT = _pick_free_port(8890, _RESERVED_PORTS)  # answers with the header line it received, then the data
 
 
 # ---------- echo servers ----------
@@ -211,7 +278,6 @@ def main():
     start_echo_servers()
 
     panel_env = dict(os.environ, LISTEN="127.0.0.1:18888", RUST_LOG="info",
-                     REGISTRATION_ENABLED="1",
                      ADMIN_INITIAL_PASSWORD="admin123")
     panel = subprocess.Popen([PANEL_BIN], env=panel_env,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -241,15 +307,12 @@ def main():
         admin_token = r["data"]["token"]
         print("[ok] forced first-login password change + re-login")
 
-        # 1b. Register + delete a temp user via /admin/users/{id}
-        # v0.4.10 PR3: registration requires password >= 8 bytes (bcrypt boundary).
-        tmp_user = f"tmp_{int(time.time())}"
-        api("POST", "/auth/register", body={"username": tmp_user, "password": "temp-pass-1"})
-        users_list = api("GET", "/admin/users", admin_token)["data"]
-        tmp_id = next(u["id"] for u in users_list if u["username"] == tmp_user)
-        del_res = api("DELETE", f"/admin/users/{tmp_id}", admin_token)
-        assert del_res["code"] == 0, f"delete user failed: {del_res}"
-        print(f"[ok] delete user {tmp_user} (id={tmp_id}) via /admin/users/{{id}}")
+        # 1b. v1.3.5: verify authenticated profile via /user/me (/auth/register and /admin/users were removed in v1.3.0).
+        me_check = api("GET", "/user/me", admin_token)
+        assert me_check["code"] == 0 and me_check["data"]["id"] == admin_uid, f"/user/me failed: {me_check}"
+        assert me_check["data"]["admin"] is True and not me_check["data"]["must_change_password"], \
+            f"unexpected /user/me state: {me_check}"
+        print(f"[ok] verified admin profile (id={admin_uid}) via /user/me")
 
         # 2. Create groups + rules as admin. Verify uid == admin (from token),
         #    NOT hardcoded uid=1 by coincidence (admin IS uid 1, so we also
@@ -432,8 +495,10 @@ def main():
         udp_traffic = rules["udp-rule"]["traffic_used"]
         print(f"[ok] rule traffic: tcp={tcp_traffic}B udp={udp_traffic}B")
 
-        users = {u["id"]: u for u in api("GET", "/admin/users", admin_token)["data"]}
-        user_traffic = users[admin_uid]["traffic_used"]
+        # v1.3.5: /admin/users was removed in v1.3.0; inspect synced traffic_used via /user/me.
+        me = api("GET", "/user/me", admin_token)["data"]
+        assert me["id"] == admin_uid, f"expected uid {admin_uid}, got {me['id']}"
+        user_traffic = me["traffic_used"]
         assert user_traffic >= tcp_traffic + udp_traffic, \
             f"users.traffic_used ({user_traffic}) should include rule traffic ({tcp_traffic + udp_traffic})"
         print(f"[ok] user traffic_used={user_traffic}B (synced from rules)")

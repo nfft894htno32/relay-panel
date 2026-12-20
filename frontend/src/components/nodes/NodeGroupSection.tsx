@@ -1,5 +1,5 @@
  
-import { useRef, type HTMLAttributes, type ReactNode } from 'react';
+import { memo, useMemo, useRef, type HTMLAttributes, type ReactNode } from 'react';
 import { Tag, Typography, Collapse } from 'antd';
 import { ArrowUpOutlined, ArrowDownOutlined } from '@ant-design/icons';
 import type { NodeDisplayRow } from '../../api/types';
@@ -7,6 +7,7 @@ import type { Tfn } from './types';
 import { NodeDesktopTable } from './NodeDesktopTable';
 import { NodeMobileList } from './NodeMobileList';
 import { formatBps } from '../../utils/format';
+import { areNodeRowArraysEqual } from '../../utils/nodeReconcile';
 import { rateSummary } from './shared';
 import { upgradableNodes } from './upgrade';
 import { UpgradeAllButton } from './UpgradeAllButton';
@@ -39,21 +40,45 @@ interface Props {
   onBatchUpgraded?: () => void;
 }
 
+// v1.3.5: compare all 12 props explicitly (element-by-element === on rows, strict === on the rest,
+// including dragHandle and dragHeaderProps so handle focus state never goes stale).
+function areNodeGroupSectionPropsEqual(prev: Props, next: Props): boolean {
+  return (
+    areNodeRowArraysEqual(prev.rows, next.rows) &&
+    prev.panelProtocol === next.panelProtocol &&
+    prev.latestNodeVersion === next.latestNodeVersion &&
+    prev.nodeVersionCheckFailed === next.nodeVersionCheckFailed &&
+    prev.isMobile === next.isMobile &&
+    prev.t === next.t &&
+    prev.openDetail === next.openDetail &&
+    prev.onDelete === next.onDelete &&
+    prev.onEditTraffic === next.onEditTraffic &&
+    prev.dragHandle === next.dragHandle &&
+    prev.dragHeaderProps === next.dragHeaderProps &&
+    prev.onBatchUpgraded === next.onBatchUpgraded
+  );
+}
+
 /** One group block: header bar (name · ID · online/total · aggregate ↑↓) +
  *  either a desktop table or mobile list. Collapsible. A group with only a
  *  placeholder row shows "no node reporting". */
-export function NodeGroupSection({ rows, panelProtocol, latestNodeVersion, nodeVersionCheckFailed, isMobile, t, openDetail, onDelete, onEditTraffic, dragHandle, dragHeaderProps, onBatchUpgraded }: Props) {
+export const NodeGroupSection = memo(function NodeGroupSection({ rows, panelProtocol, latestNodeVersion, nodeVersionCheckFailed, isMobile, t, openDetail, onDelete, onEditTraffic, dragHandle, dragHeaderProps, onBatchUpgraded }: Props) {
   // The upgrade column / badge is the admin view, like the batch buttons.
   const showUpgrade = !!onBatchUpgraded;
   const head = rows[0];
-  const { total, online, up, down } = rateSummary(rows);
+  const { total, online, up, down } = useMemo(() => rateSummary(rows), [rows]);
   const region = head.region;
   const lineType = head.line_type;
   const onlyPlaceholder = rows.length === 1 && !head.node_id;
   // Same eligibility as the per-node button (see upgrade.ts), counted per group.
-  const upgradable = onBatchUpgraded
-    ? upgradableNodes(rows, latestNodeVersion, panelProtocol, nodeVersionCheckFailed)
-    : [];
+  const upgradable = useMemo(
+    () =>
+      onBatchUpgraded
+        ? upgradableNodes(rows, latestNodeVersion, panelProtocol, nodeVersionCheckFailed)
+        : [],
+    [onBatchUpgraded, rows, latestNodeVersion, panelProtocol, nodeVersionCheckFailed],
+  );
+  const upgradeLayoutKey = useMemo(() => ({ rows, t }), [rows, t]);
 
   // The icon is lined up over the table's 节点更新 column (UpgradeSlot) and must
   // not land on anything marked data-upgrade-obstacle.
@@ -74,7 +99,7 @@ export function NodeGroupSection({ rows, panelProtocol, latestNodeVersion, nodeV
       <Tag color={online > 0 ? 'green' : undefined} data-upgrade-obstacle="">{online}/{total}</Tag>
       <span style={{ marginLeft: 'auto', display: 'inline-flex', flexWrap: 'wrap', alignItems: 'center', gap: 8 }}>
         {upgradable.length > 0 && (
-          <UpgradeSlot rowRef={headerRef} tablesRef={sectionRef}>
+          <UpgradeSlot rowRef={headerRef} tablesRef={sectionRef} layoutKey={upgradeLayoutKey}>
             <UpgradeAllButton
               nodes={upgradable}
               latestNodeVersion={latestNodeVersion}
@@ -124,4 +149,4 @@ export function NodeGroupSection({ rows, panelProtocol, latestNodeVersion, nodeV
       />
     </div>
   );
-}
+}, areNodeGroupSectionPropsEqual);

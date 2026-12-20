@@ -81,6 +81,7 @@ jobs:
           cp target/${{ matrix.rust_target }}/release/relay-node ${{ matrix.asset_name }}
           chmod +x ${{ matrix.asset_name }}
           file ${{ matrix.asset_name }}
+          file ${{ matrix.asset_name }} | grep -E "statically linked|static-pie linked"
           ls -lh ${{ matrix.asset_name }}
 
       - name: Generate SHA256 checksum
@@ -247,6 +248,18 @@ jobs:
           OUT=$(./relay-node-linux-amd64 --version 2>/dev/null || true)
           echo "binary reports: $OUT"
           echo "$OUT" | grep -q "${{ steps.ver.outputs.version }}" || { echo "::error::binary version does not match ${{ steps.ver.outputs.version }}"; exit 1; }
+
+      - name: Download + checksum-verify arm64 asset
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          gh release download "$TAG" --pattern "relay-node-linux-arm64*" --dir dl-arm64
+          cd dl-arm64
+          # Confirm the arm64 asset is intact (re-run the published sha256).
+          sha256sum -c relay-node-linux-arm64.sha256
+          # Confirm it's a valid statically linked ARM aarch64 ELF binary.
+          file relay-node-linux-arm64
+          file relay-node-linux-arm64 | grep -q "aarch64"
+          file relay-node-linux-arm64 | grep -E "statically linked|static-pie linked"
 
       - name: Verify node Docker image version matches tag
         run: |

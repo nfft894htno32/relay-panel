@@ -10,6 +10,25 @@ independent `v*` / `node-v*` tracks since this release).
 
 ## [Unreleased]
 
+## [1.3.5] - 2026-12-20
+
+Performance, concurrency, and long-lived browser session stability release (fully backwards-compatible with all existing `relay-node` versions; pairs with `node-v1.3.2` for HTTP `ETag`/`304` config polling).
+
+> **Behavior Change — Automatic cleanup of long-offline node records (`NODE_STATUS_RETENTION_DAYS`)**: Node status records whose `last_seen` timestamp is older than **30 days** (and that do not have an active WebSocket connection) are now automatically pruned during hourly maintenance: stale-node removal deletes that node's label (`node_label:*`), traffic quota record (`node_traffic:*`), and any `geoip:{ip}` entry no longer referenced by other nodes immediately; a separate orphaned `geoip:*` sweep deletes unreferenced entries whose `cached_at` reaches or exceeds `GEOIP_CACHE_TTL`. If a pruned node reports again later, it registers as a fresh node. Set `NODE_STATUS_RETENTION_DAYS=0` in `.env` to disable automatic node pruning.
+
+### Changed
+
+- **SQLite WAL `synchronous=NORMAL` & writer serialization (`SQLITE_SYNCHRONOUS`)**: Defaults SQLite to `PRAGMA synchronous = NORMAL` (configurable via `SQLITE_SYNCHRONOUS=normal|full`), sets a 64 MiB `journal_size_limit` and `temp_store = MEMORY`, and serializes write transactions before acquiring pool connections so concurrent writes never starve WAL read queries across the 5-connection pool.
+- **Single-transaction status reporting & zero-query fast paths**: Merged `node_status:*`, `node_traffic:*`, and `node_metrics_history` writes into one atomic transaction (`apply_status_report`), skipped `notify:config` lookups when in-memory traffic alert evaluation has no pending threshold crossing, cached confirmed absence of legacy group-keyed status rows, and reused authenticated `DeviceGroup` rows during `GET /api/v1/node/config`.
+- **Eliminated N+1 queries & added indexed KVS prefix scans**: `GET /api/v1/nodes` now resolves group metadata from a single `list_groups` map and lazily loads `geoip:*` in one indexed scan; SQLite `scan_prefix` uses primary-key range/GLOB index scans instead of case-insensitive full-table `LIKE` scans, and PostgreSQL adds `idx_kvs_key_pattern` (`text_pattern_ops`) with `LIKE ... ESCAPE '\'`.
+- **Node config `ETag` / `304 Not Modified` & HTTP response compression**: `GET /api/v1/node/config` now emits strong `ETag` headers and honours `If-None-Match` (`304 Not Modified` with empty body); enabled built-in `gzip` and `br` compression plus `Cache-Control` headers (`immutable` for verified `/assets/*` bundles, `no-cache` for SPA HTML fallbacks so missing chunks during upgrades are never poison-cached as HTML).
+- **Frontend polling, memoization, and background tab suspension**: Eliminated 2-second full-page table re-renders and per-render synchronous layout thrashing (`UpgradeSlot`) on the Node Status page, prevented 10-second full chart redraws on the Dashboard, parallelized Dashboard data fetches, paused polling when browser tabs are hidden (`visibilitychange`), and wired `StrictMode`-safe `AbortController` cancellation across polls and chart range switches.
+
+### Fixed
+
+- **PostgreSQL `40P01` deadlock on concurrent multi-node traffic batches**: Ordered rule updates by `rule_id` and coalesced per-owner `users` byte updates inside `apply_traffic_batch_with_id`.
+- **Per-node traffic lock contention & live-rate read/write lock contention**: Prevented `NodeTrafficLocks` removal races while another report is queued or committing, preserved shared GeoIP cache entries when sibling or reinstalled nodes share a public IP, converted 2-second WebSocket live-rate updates to shared read-lock atomic updates, and scoped `/api/v1/nodes/live-rates` and `get_node_status` error fallbacks strictly to the caller's resource scope.
+
 ## [1.3.4] - 2026-11-21
 
 Panel-only feature release (runs alongside `node-v1.3.1`, no node upgrade required and no destructive schema changes). Adds per-node NIC traffic quota accounting, calibration, monthly auto-reset, and Telegram/email threshold & exhaustion alerting.

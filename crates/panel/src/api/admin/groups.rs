@@ -225,8 +225,12 @@ pub async fn delete_group(
             )
             .await;
             state.node_connections.close_group(id).await;
-            if let Err(e) =
-                crate::service::traffic::remove_group_status(state.db.as_ref(), id).await
+            if let Err(e) = crate::service::traffic::remove_group_status(
+                state.db.as_ref(),
+                &state.node_traffic_locks,
+                id,
+            )
+            .await
             {
                 tracing::warn!(
                     "delete_group {}: removing its node records failed: {}",
@@ -234,6 +238,11 @@ pub async fn delete_group(
                     e
                 );
             }
+            state
+                .legacy_status_absent
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
             Json(ApiResponse::success(()))
         }
         Err(e) => {

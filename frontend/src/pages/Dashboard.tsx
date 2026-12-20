@@ -3,19 +3,25 @@ import {
   CloudServerOutlined, ApiOutlined, DashboardOutlined, ReloadOutlined,
   ArrowUpOutlined, ArrowDownOutlined,
 } from '@ant-design/icons';
-import { useEffect, useMemo, useState } from 'react';
+import axios from 'axios';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import api from '../api/client';
 import type { ApiEnvelope, ForwardRule, DeviceGroup, NodeStatus } from '../api/types';
 import { useI18n } from '../i18n/context';
-import { aggregateNodesByGroup } from '../components/nodes/aggregate';
+import { aggregateNodesByGroup, type NodeGroupSummary } from '../components/nodes/aggregate';
 import TrafficChart from '../components/TrafficChart';
 import NodeMetricsChart from '../components/NodeMetricsChart';
 import { formatBps, formatBytes } from '../utils/format';
+import { sameNodeGroupSummaries, sameRules, sameStats } from '../utils/dashboardEquals';
 import { PanelUpdateButton } from '../components/PanelUpdateButton';
 import { useIsMobile, useTableScroll } from '../hooks/useIsMobile';
 
 const { Text } = Typography;
+
+const GROUP_ROW_STYLE = { cursor: 'pointer' } as const;
+const statusColor = (s: string) =>
+  s === 'online' ? 'green' : s === 'partial' ? 'orange' : 'red';
 
 interface VersionInfo {
   current_version: string;
@@ -39,48 +45,82 @@ export default function Dashboard() {
   const tableScroll = useTableScroll();
   const [stats, setStats] = useState({ rules: 0, groups: 0 });
   const [ruleList, setRuleList] = useState<ForwardRule[]>([]);
-  const [nodes, setNodes] = useState<NodeStatus[]>([]);
+  // v1.3.5: store pre-aggregated NodeGroupSummary[] so volatile node fields
+  // (last_seen/uptime/cpu/mem) never trigger Dashboard re-renders while idle.
+  const [groups, setGroups] = useState<NodeGroupSummary[]>([]);
   const [versionInfo, setVersionInfo] = useState<VersionInfo | null>(null);
   const [showChangelog, setShowChangelog] = useState(false);
   const [versionRefreshing, setVersionRefreshing] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
 
-  const load = async () => {
+  const loadControllerRef = useRef<AbortController | null>(null);
+  const versionControllerRef = useRef<AbortController | null>(null);
+
+  // v1.3.5: StrictMode-safe in-flight guard + concurrent /rules, /groups, /nodes fetch.
+  const load = useCallback(async () => {
+    if (document.hidden) return;
+    if (loadControllerRef.current) return;
+    const ac = new AbortController();
+    loadControllerRef.current = ac;
     try {
-      const [rules, groups] = await Promise.all([
-        api.get<unknown, ApiEnvelope<ForwardRule[]>>('/rules'),
-        api.get<unknown, ApiEnvelope<DeviceGroup[]>>('/groups'),
+      const [coreSettled, nodesSettled] = await Promise.allSettled([
+        Promise.all([
+          api.get<unknown, ApiEnvelope<ForwardRule[]>>('/rules', { signal: ac.signal }),
+          api.get<unknown, ApiEnvelope<DeviceGroup[]>>('/groups', { signal: ac.signal }),
+        ]),
+        api.get<unknown, ApiEnvelope<NodeStatus[]>>('/nodes', { signal: ac.signal }),
       ]);
-      if (rules.code !== 0 || groups.code !== 0) {
-        setLoadFailed(true);
+
+      if (ac.signal.aborted) return;
+
+      if (coreSettled.status === 'fulfilled') {
+        const [rules, deviceGroups] = coreSettled.value;
+        if (rules.code !== 0 || deviceGroups.code !== 0) {
+          setLoadFailed(true);
+        } else {
+          setLoadFailed(false);
+          const nextStats = {
+            rules: rules.data?.length || 0,
+            groups: deviceGroups.data?.length || 0,
+          };
+          setStats((prev) => (sameStats(prev, nextStats) ? prev : nextStats));
+          const nextRules = rules.data || [];
+          setRuleList((prev) => (sameRules(prev, nextRules) ? prev : nextRules));
+        }
       } else {
-        setLoadFailed(false);
-        setStats({
-          rules: rules.data?.length || 0,
-          groups: groups.data?.length || 0,
-        });
-        setRuleList(rules.data || []);
+        const err = coreSettled.reason;
+        if (!axios.isCancel(err) && !ac.signal.aborted) {
+          setLoadFailed(true);
+        }
       }
-    } catch {
-      setLoadFailed(true);
+
+      if (nodesSettled.status === 'fulfilled') {
+        const nextGroups = aggregateNodesByGroup(nodesSettled.value.data || []);
+        setGroups((prev) => (sameNodeGroupSummaries(prev, nextGroups) ? prev : nextGroups));
+      }
+    } finally {
+      if (loadControllerRef.current === ac) {
+        loadControllerRef.current = null;
+      }
     }
+  }, []);
 
-    try {
-      const nodeStatus = await api.get<unknown, ApiEnvelope<NodeStatus[]>>('/nodes');
-      setNodes(nodeStatus.data || []);
-    } catch { /* ignore */ }
-  };
-
-  const checkVersion = async (forceRefresh = false) => {
+  const checkVersion = useCallback(async (forceRefresh = false) => {
+    if (!forceRefresh && versionControllerRef.current) return;
+    versionControllerRef.current?.abort();
+    const ac = new AbortController();
+    versionControllerRef.current = ac;
     if (forceRefresh) setVersionRefreshing(true);
     try {
       // ?refresh=true bypasses the 30-minute server-side cache so the manual
       // "check update" button always queries GitHub live. Backend accepts
       // true/false/1/0; frontend standardizes on "true".
       const url = forceRefresh ? '/system/version?refresh=true' : '/system/version';
-      const res = await api.get<unknown, VersionInfo>(url);
+      const res = await api.get<unknown, VersionInfo>(url, { signal: ac.signal });
+      if (ac.signal.aborted) return;
       setVersionInfo(res);
     } catch (err: unknown) {
+      if (axios.isCancel(err) || ac.signal.aborted) return;
       // axios errors expose the response on err.response (AxiosError); other
       // throws just have a message. Read whatever is available and surface it
       // so the user can diagnose (was hardcoded "Network error" which always
@@ -94,9 +134,10 @@ export default function Dashboard() {
         e?.response?.data?.error_message ||
         e?.response?.data?.message ||
         e?.message;
-      setVersionInfo({
-        current_version: versionInfo?.current_version || '',
-        latest_version: versionInfo?.latest_version || '',
+      // v1.3.5: functional update avoids stale versionInfo === null closure in the 30m interval.
+      setVersionInfo((prev) => ({
+        current_version: prev?.current_version || '',
+        latest_version: prev?.latest_version || '',
         has_update: false,
         is_outdated: false,
         release_url: '',
@@ -104,25 +145,53 @@ export default function Dashboard() {
         published_at: '',
         check_failed: true,
         error_message: serverMsg || 'Unknown error',
-      });
+      }));
     } finally {
-      if (forceRefresh) setVersionRefreshing(false);
+      if (forceRefresh && !ac.signal.aborted) {
+        setVersionRefreshing(false);
+      }
+      if (versionControllerRef.current === ac) {
+        versionControllerRef.current = null;
+      }
     }
-  };
-
-  useEffect(() => {
-    load();
-    checkVersion();
-    const ti = setInterval(load, 10000);
-    const tv = setInterval(checkVersion, 1800000); // 30 min
-    return () => { clearInterval(ti); clearInterval(tv); };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // v0.4.17: collapse raw /nodes rows into one summary per group. The whole
-  //  row is clickable → /nodes for per-node detail (kept there to avoid
-  //  duplicating the node-status page on the dashboard).
-  const groups = useMemo(() => aggregateNodesByGroup(nodes), [nodes]);
+  useEffect(() => {
+    void load();
+    void checkVersion();
+    const ti = window.setInterval(() => {
+      void load();
+    }, 10000);
+    const tv = window.setInterval(() => {
+      void checkVersion();
+    }, 1800000); // 30 min
+    return () => {
+      window.clearInterval(ti);
+      window.clearInterval(tv);
+      loadControllerRef.current?.abort();
+      loadControllerRef.current = null;
+      versionControllerRef.current?.abort();
+      versionControllerRef.current = null;
+    };
+  }, [load, checkVersion]);
+
+  // v1.3.5: pause polling while hidden and immediately refresh when tab becomes visible.
+  useEffect(() => {
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        void load();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [load]);
+
+  const chartRules = useMemo(
+    () => ruleList.map((r) => ({ id: r.id, name: r.name })),
+    [ruleList],
+  );
   // v1.2.12: enabled / total rules per inbound group. Every node of a group
   // runs that group's rules, so this is also each machine's count when a
   // machine has its own group — and how a new machine is checked against the
@@ -138,79 +207,84 @@ export default function Dashboard() {
     return m;
   }, [ruleList]);
 
-  const statusColor = (s: string) =>
-    s === 'online' ? 'green' : s === 'partial' ? 'orange' : 'red';
-  const statusLabel = (s: string) =>
-    s === 'online' ? t('groupStatusOnline')
-      : s === 'partial' ? t('groupStatusPartial')
-        : t('groupStatusOffline');
+  const groupColumns = useMemo(() => {
+    const statusLabel = (s: string) =>
+      s === 'online' ? t('groupStatusOnline')
+        : s === 'partial' ? t('groupStatusPartial')
+          : t('groupStatusOffline');
 
-  const groupColumns = [
-    {
-      title: t('groupName'), key: 'group', width: 200,
-      render: (_: unknown, r: ReturnType<typeof aggregateNodesByGroup>[number]) => (
-        <Space size={6}>
-          <Text strong>{r.group_name || '-'}</Text>
-          <Text type="secondary" style={{ fontSize: 12 }}>ID: {r.group_id}</Text>
-        </Space>
-      ),
-    },
-    {
-      title: t('status'), key: 'status', width: 100,
-      render: (_: unknown, r: ReturnType<typeof aggregateNodesByGroup>[number]) => (
-        <Tag color={statusColor(r.status)}>{statusLabel(r.status)}</Tag>
-      ),
-    },
-    {
-      title: t('groupNodes'), key: 'nodes', width: 90,
-      render: (_: unknown, r: ReturnType<typeof aggregateNodesByGroup>[number]) => (
-        <span className="rp-mono">{r.online_nodes}/{r.total_nodes}</span>
-      ),
-    },
-    {
-      title: t('groupRules'), key: 'rules', width: 100,
-      render: (_: unknown, r: ReturnType<typeof aggregateNodesByGroup>[number]) => {
-        const c = rulesByGroup.get(r.group_id) ?? { enabled: 0, total: 0 };
-        return (
-          <Tooltip title={t('groupRulesHint')}>
-            <span className="rp-mono">{c.enabled}/{c.total}</span>
-          </Tooltip>
-        );
+    return [
+      {
+        title: t('groupName'), key: 'group', width: 200,
+        render: (_: unknown, r: NodeGroupSummary) => (
+          <Space size={6}>
+            <Text strong>{r.group_name || '-'}</Text>
+            <Text type="secondary" style={{ fontSize: 12 }}>ID: {r.group_id}</Text>
+          </Space>
+        ),
       },
-    },
-    {
-      title: t('connections'), dataIndex: 'connections', key: 'connections', width: 90,
-      render: (v: number) => <span className="rp-mono">{v}</span>,
-    },
-    {
-      title: t('groupRate'), key: 'rate', width: 180,
-      render: (_: unknown, r: ReturnType<typeof aggregateNodesByGroup>[number]) => (
-        <span className="rp-mono" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 8 }}>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            <ArrowUpOutlined /> {formatBps(r.upload_bps)}
-          </Text>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            <ArrowDownOutlined /> {formatBps(r.download_bps)}
-          </Text>
-        </span>
-      ),
-    },
-    {
-      title: t('groupTraffic'), key: 'traffic', width: 200,
-      render: (_: unknown, r: ReturnType<typeof aggregateNodesByGroup>[number]) => (
-        <Tooltip title={t('groupTrafficHint')}>
+      {
+        title: t('status'), key: 'status', width: 100,
+        render: (_: unknown, r: NodeGroupSummary) => (
+          <Tag color={statusColor(r.status)}>{statusLabel(r.status)}</Tag>
+        ),
+      },
+      {
+        title: t('groupNodes'), key: 'nodes', width: 90,
+        render: (_: unknown, r: NodeGroupSummary) => (
+          <span className="rp-mono">{r.online_nodes}/{r.total_nodes}</span>
+        ),
+      },
+      {
+        title: t('groupRules'), key: 'rules', width: 100,
+        render: (_: unknown, r: NodeGroupSummary) => {
+          const c = rulesByGroup.get(r.group_id) ?? { enabled: 0, total: 0 };
+          return (
+            <Tooltip title={t('groupRulesHint')}>
+              <span className="rp-mono">{c.enabled}/{c.total}</span>
+            </Tooltip>
+          );
+        },
+      },
+      {
+        title: t('connections'), dataIndex: 'connections', key: 'connections', width: 90,
+        render: (v: number) => <span className="rp-mono">{v}</span>,
+      },
+      {
+        title: t('groupRate'), key: 'rate', width: 180,
+        render: (_: unknown, r: NodeGroupSummary) => (
           <span className="rp-mono" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 8 }}>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              <ArrowUpOutlined /> {formatBytes(r.upload_bytes)}
+              <ArrowUpOutlined /> {formatBps(r.upload_bps)}
             </Text>
             <Text type="secondary" style={{ fontSize: 12 }}>
-              <ArrowDownOutlined /> {formatBytes(r.download_bytes)}
+              <ArrowDownOutlined /> {formatBps(r.download_bps)}
             </Text>
           </span>
-        </Tooltip>
-      ),
-    },
-  ];
+        ),
+      },
+      {
+        title: t('groupTraffic'), key: 'traffic', width: 200,
+        render: (_: unknown, r: NodeGroupSummary) => (
+          <Tooltip title={t('groupTrafficHint')}>
+            <span className="rp-mono" style={{ display: 'inline-flex', flexWrap: 'wrap', gap: 8 }}>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                <ArrowUpOutlined /> {formatBytes(r.upload_bytes)}
+              </Text>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                <ArrowDownOutlined /> {formatBytes(r.download_bytes)}
+              </Text>
+            </span>
+          </Tooltip>
+        ),
+      },
+    ];
+  }, [t, rulesByGroup]);
+
+  const handleGroupRow = useCallback(
+    () => ({ onClick: () => navigate('/nodes'), style: GROUP_ROW_STYLE }),
+    [navigate],
+  );
 
   // Version banner logic
   const ignoredVersion = localStorage.getItem(IGNORED_KEY);
@@ -312,7 +386,7 @@ export default function Dashboard() {
       </Row>
 
       {/* v1.2.0: fleet-wide traffic trend, with per-rule drill-down. */}
-      <TrafficChart rules={ruleList.map(r => ({ id: r.id, name: r.name }))} />
+      <TrafficChart rules={chartRules} />
 
       {/* v1.2.4: node CPU / memory / connections, directly below the traffic
           chart — the two answer "how much" and "was the box coping", which is
@@ -330,7 +404,7 @@ export default function Dashboard() {
               pagination={false}
               size="small"
               scroll={tableScroll}
-              onRow={() => ({ onClick: () => navigate('/nodes'), style: { cursor: 'pointer' } })}
+              onRow={handleGroupRow}
             />
         }
       </Card>

@@ -26,9 +26,13 @@
 
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::Interest;
 use tokio::net::TcpStream;
+
+use super::relay_io::{self, Activity};
 
 /// Pipe capacity we try to set (64 KiB = 16 × 4 KiB pages), matching realm's
 /// default. Best-effort: if `F_SETPIPE_SZ` fails we keep the kernel default.
@@ -96,21 +100,27 @@ fn shutdown_write(fd: RawFd) {
     }
 }
 
-/// Pump one direction, `src → dst`, with splice via a private pipe. Returns the
-/// total bytes moved. On return (EOF or error) the destination's write half is
-/// shut down so the peer sees EOF and the opposite pump can finish too.
+/// Pump one direction, `src → dst`, with splice via a private pipe. On return
+/// (EOF or error) the destination's write half is shut down so the peer sees
+/// EOF and the opposite pump can finish too.
 ///
 /// v1.2.3: `on_bytes` fires on every successful splice INTO the destination,
-/// so bytes are reportable as they move. The return value used to be the only
-/// output, which meant a caller could not bill a connection until it ended — a
-/// long-lived tunnel moved unlimited traffic while its owner's quota read zero.
-/// With the callback the unreported amount is never more than one in-flight
-/// chunk.
-async fn pump(src: &TcpStream, dst: &TcpStream, on_bytes: impl Fn(u64)) -> io::Result<u64> {
+/// so bytes are reportable as they move.
+///
+/// node-v1.3.2 (N1): touches `activity` on every non-EOF splice read/write and
+/// increments `counted` atomically so `zero_copy_bidirectional_cfg` can still
+/// return accurate byte totals even when the opposite pump is cut by the
+/// half-close or global idle timeout.
+async fn pump(
+    src: &TcpStream,
+    dst: &TcpStream,
+    activity: &Activity,
+    counted: &AtomicU64,
+    on_bytes: impl Fn(u64),
+) -> io::Result<()> {
     let pipe = Pipe::new()?;
     let src_fd = src.as_raw_fd();
     let dst_fd = dst.as_raw_fd();
-    let mut total: u64 = 0;
 
     let result = async {
         loop {
@@ -129,6 +139,7 @@ async fn pump(src: &TcpStream, dst: &TcpStream, on_bytes: impl Fn(u64)) -> io::R
             if n == 0 {
                 break; // source EOF — clean end of stream
             }
+            activity.touch();
 
             // Step 2: pipe → socket, drained fully. The pipe is non-empty, so
             // EAGAIN can only mean the destination is not writable.
@@ -139,8 +150,10 @@ async fn pump(src: &TcpStream, dst: &TcpStream, on_bytes: impl Fn(u64)) -> io::R
                     Ok(0) => return Ok(()), // destination closed for writing
                     Ok(m) => {
                         left -= m;
-                        total += m as u64;
-                        on_bytes(m as u64);
+                        let moved = m as u64;
+                        counted.fetch_add(moved, Ordering::Relaxed);
+                        activity.touch();
+                        on_bytes(moved);
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
                     Err(e) => return Err(e),
@@ -154,11 +167,12 @@ async fn pump(src: &TcpStream, dst: &TcpStream, on_bytes: impl Fn(u64)) -> io::R
     // Whether we ended on EOF or an error, signal EOF to the destination's peer
     // so the other direction's pump unblocks and the connection tears down.
     shutdown_write(dst_fd);
-    result.map(|()| total)
+    result
 }
 
 /// Forward bytes both ways between `a` and `b` with splice zero-copy until both
-/// directions reach EOF. Returns `(a→b bytes, b→a bytes)`.
+/// directions reach EOF (or the configured N1 half-close / idle timeout fires).
+/// Returns `(a→b bytes, b→a bytes)`.
 ///
 /// The streams are wrapped in `Arc` so both pump tasks can drive readiness on
 /// them concurrently (`readable`/`writable`/`try_io` take `&self`); the raw fds
@@ -169,13 +183,48 @@ pub async fn zero_copy_bidirectional(
     on_up: impl Fn(u64),
     on_down: impl Fn(u64),
 ) -> io::Result<(u64, u64)> {
+    zero_copy_bidirectional_cfg(
+        a,
+        b,
+        on_up,
+        on_down,
+        relay_io::tcp_half_close_idle(),
+        relay_io::tcp_idle_timeout(),
+    )
+    .await
+}
+
+/// node-v1.3.2 (N1): configurable timeout variant of [`zero_copy_bidirectional`]
+/// used by Linux splice unit tests so timeout behavior can be verified in
+/// milliseconds without mutating process-wide environment variables.
+pub async fn zero_copy_bidirectional_cfg(
+    a: TcpStream,
+    b: TcpStream,
+    on_up: impl Fn(u64),
+    on_down: impl Fn(u64),
+    half_close_idle: Option<Duration>,
+    idle_timeout: Option<Duration>,
+) -> io::Result<(u64, u64)> {
     let a = Arc::new(a);
     let b = Arc::new(b);
+    let activity = Activity::new();
+    let up_counted = AtomicU64::new(0);
+    let down_counted = AtomicU64::new(0);
     let (a_up, b_up) = (a.clone(), b.clone());
-    let ab = pump(&a_up, &b_up, on_up); // a → b
-    let ba = pump(&b, &a, on_down); // b → a
-    let (r_ab, r_ba) = tokio::join!(ab, ba);
-    Ok((r_ab?, r_ba?))
+    let ab = pump(&a_up, &b_up, &activity, &up_counted, on_up); // a → b
+    let ba = pump(&b, &a, &activity, &down_counted, on_down); // b → a
+    let (r_ab, r_ba) =
+        relay_io::join_with_timeouts_cfg(&activity, ab, ba, half_close_idle, idle_timeout).await;
+    if let Some(Err(e)) = r_ab {
+        return Err(e);
+    }
+    if let Some(Err(e)) = r_ba {
+        return Err(e);
+    }
+    Ok((
+        up_counted.load(Ordering::Relaxed),
+        down_counted.load(Ordering::Relaxed),
+    ))
 }
 
 #[cfg(test)]
@@ -291,5 +340,51 @@ mod tests {
             "the reported chunks must add up to exactly what was forwarded"
         );
         assert_eq!(up, payload.len() as u64, "up count must equal payload size");
+    }
+
+    /// node-v1.3.2 (N1): when the client half-closes (FIN) and the target
+    /// ignores EOF and never closes its write side, splice must cut the
+    /// connection once `half_close_idle` elapses instead of leaking two fds.
+    #[tokio::test]
+    async fn splice_cuts_hung_half_closed_peer() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_hold = tokio::spawn(async move {
+            let (mut s, _) = target.accept().await.unwrap();
+            let mut b = [0u8; 64];
+            // Read client's payload + EOF, then deliberately hang open without closing!
+            let _ = s.read(&mut b).await;
+            let _ = s.read(&mut b).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay.local_addr().unwrap();
+        let relay_task = tokio::spawn(async move {
+            let (client, _) = relay.accept().await.unwrap();
+            let upstream = TcpStream::connect(target_addr).await.unwrap();
+            zero_copy_bidirectional_cfg(
+                client,
+                upstream,
+                |_| {},
+                |_| {},
+                Some(Duration::from_millis(120)),
+                None,
+            )
+            .await
+            .unwrap()
+        });
+
+        let mut client = TcpStream::connect(relay_addr).await.unwrap();
+        client.write_all(b"ping").await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let (up, down) = tokio::time::timeout(Duration::from_secs(2), relay_task)
+            .await
+            .expect("splice must cut hung half-closed peer within grace")
+            .unwrap();
+        assert_eq!(up, 4);
+        assert_eq!(down, 0);
+        target_hold.abort();
     }
 }

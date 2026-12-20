@@ -340,8 +340,10 @@ async fn legacy_not_null_sni_column_compatible_with_none_sni() {
     assert_eq!(fetched.targets[1].position, 2);
 
     // Update to set SNI, then clear back to None
-    let mut upd = RuleUpdate::default();
-    upd.sni = Some(Some("sub.example.com"));
+    let upd = RuleUpdate {
+        sni: Some(Some("sub.example.com")),
+        ..Default::default()
+    };
     db.update_rule_full(rid, &ResourceScope::All, &upd)
         .await
         .unwrap();
@@ -352,8 +354,10 @@ async fn legacy_not_null_sni_column_compatible_with_none_sni() {
         .unwrap();
     assert_eq!(fetched2.sni.as_deref(), Some("sub.example.com"));
 
-    let mut clear_upd = RuleUpdate::default();
-    clear_upd.sni = Some(None);
+    let clear_upd = RuleUpdate {
+        sni: Some(None),
+        ..Default::default()
+    };
     db.update_rule_full(rid, &ResourceScope::All, &clear_upd)
         .await
         .unwrap();
@@ -426,4 +430,296 @@ async fn apply_traffic_batch_counts_real_bytes_and_updates_stats() {
     assert_eq!(r.traffic_used, 3000);
     let u = UserRepository::find_by_id(&db, 1).await.unwrap().unwrap();
     assert_eq!(u.traffic_used, 3000);
+}
+
+// ── v1.3.5: KvsRepository scan_prefix & TrafficRepository atomic writes ──
+
+#[tokio::test]
+async fn scan_prefix_matches_exact_prefix_and_escapes_wildcards() {
+    let db = repo().await;
+    for (k, v) in [
+        ("node_status:1", "legacy-1"),
+        ("node_status:1:n1", "per-node-1"),
+        ("node_statusX:1", "underscore-trap-1"),
+        ("nodeXstatus:1", "underscore-trap-2"),
+        ("NODE_STATUS:1", "uppercase-trap"),
+        ("pct%key:1", "pct-ok"),
+        ("pctXkey:1", "pct-trap"),
+        (r"bs\key:1", "bs-ok"),
+        ("glob*?[key\x7f:1", "glob-range-ok"),
+        ("glob*?[key\x7f", "glob-del-root"),
+        ("glob*?[key\x7fa", "glob-del-child"),
+        ("globX?[key\x7fa", "glob-del-trap"),
+        ("节点状态_1", "cjk-1"),
+        ("节点状态X1", "cjk-underscore-trap"),
+        ("节点状态", "cjk-exact"),
+        ("节点其他", "cjk-other"),
+    ] {
+        db.set(k, v).await.unwrap();
+    }
+
+    // Empty prefix returns every row.
+    let all = db.scan_prefix("").await.unwrap();
+    assert_eq!(all.len(), 16);
+
+    let keys_of = |mut rows: Vec<(String, String)>| -> Vec<String> {
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows.into_iter().map(|(k, _)| k).collect()
+    };
+
+    // Standard colon-terminated prefix: exact, case-sensitive, `_` literal.
+    assert_eq!(
+        keys_of(db.scan_prefix("node_status:").await.unwrap()),
+        vec!["node_status:1", "node_status:1:n1"]
+    );
+    // Prefix containing `_` without trailing colon: does not match `nodeXstatus:1`,
+    // while `node_statusX:1` starts with `node_status` so check `node_status:` vs `node_status`.
+    assert_eq!(
+        keys_of(db.scan_prefix("node_status").await.unwrap()),
+        vec!["node_status:1", "node_status:1:n1", "node_statusX:1"]
+    );
+    // Literal `%` and `\`.
+    assert_eq!(
+        keys_of(db.scan_prefix("pct%key:").await.unwrap()),
+        vec!["pct%key:1"]
+    );
+    assert_eq!(
+        keys_of(db.scan_prefix(r"bs\key:").await.unwrap()),
+        vec![r"bs\key:1"]
+    );
+    // Trailing 0x7F (DEL) + GLOB metacharacters (`*`, `?`, `[`) triggers SQLite GLOB fallback.
+    assert_eq!(
+        keys_of(db.scan_prefix("glob*?[key\x7f").await.unwrap()),
+        vec!["glob*?[key\x7f", "glob*?[key\x7f:1", "glob*?[key\x7fa"]
+    );
+    // Trailing multi-byte UTF-8 (CJK) triggers SQLite GLOB fallback and PG LIKE escape.
+    assert_eq!(
+        keys_of(db.scan_prefix("节点状态").await.unwrap()),
+        vec!["节点状态", "节点状态X1", "节点状态_1"]
+    );
+    assert_eq!(
+        keys_of(db.scan_prefix("节点状态_").await.unwrap()),
+        vec!["节点状态_1"]
+    );
+}
+
+#[tokio::test]
+async fn apply_status_report_commits_all_and_rolls_back_on_failure() {
+    let db = repo().await;
+    seed_group(&db, 1).await;
+
+    let sample = NodeMetricSample {
+        node_id: "n1".into(),
+        group_id: 1,
+        hour_ts: "2026-10-15 12:00:00".into(),
+        cpu: 25.0,
+        mem: 40.0,
+        connections: 12,
+    };
+    let writes = StatusReportWrites {
+        status_key: "node_status:1:n1",
+        status_json: r#"{"node_id":"n1","cpu":25.0}"#,
+        traffic_record: Some(("node_traffic:1:n1", r#"{"total_bytes":1000}"#)),
+        metrics: Some(&sample),
+    };
+    db.apply_status_report(&writes).await.unwrap();
+
+    assert_eq!(
+        db.get("node_status:1:n1").await.unwrap().as_deref(),
+        Some(r#"{"node_id":"n1","cpu":25.0}"#)
+    );
+    assert_eq!(
+        db.get("node_traffic:1:n1").await.unwrap().as_deref(),
+        Some(r#"{"total_bytes":1000}"#)
+    );
+    let metrics = db
+        .query_node_metrics("2026-10-15 00:00:00", false)
+        .await
+        .unwrap();
+    assert_eq!(metrics.len(), 1);
+    assert_eq!(metrics[0].conn_max, 12);
+
+    // Drop `node_metrics_history` so the 3rd statement in `apply_status_report` fails;
+    // the entire transaction must roll back, leaving both KVS keys untouched.
+    sqlx::query("DROP TABLE node_metrics_history")
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let bad_writes = StatusReportWrites {
+        status_key: "node_status:1:n2",
+        status_json: r#"{"node_id":"n2","cpu":99.0}"#,
+        traffic_record: Some(("node_traffic:1:n2", r#"{"total_bytes":9999}"#)),
+        metrics: Some(&NodeMetricSample {
+            node_id: "n2".into(),
+            ..sample
+        }),
+    };
+    assert!(db.apply_status_report(&bad_writes).await.is_err());
+    assert!(
+        db.get("node_status:1:n2").await.unwrap().is_none(),
+        "status_key write must roll back when metrics write fails"
+    );
+    assert!(
+        db.get("node_traffic:1:n2").await.unwrap().is_none(),
+        "traffic_record write must roll back when metrics write fails"
+    );
+}
+
+#[tokio::test]
+async fn apply_traffic_batch_coalesces_same_owner_and_sorts_rules() {
+    let db = repo().await;
+    seed_group(&db, 1).await;
+    sqlx::query(
+        "INSERT INTO users (id, username, password, admin) VALUES (2, 'bob', '$2b$04$hash', 0)",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+
+    let r1 = db
+        .create_rule_full(
+            "r1",
+            1,
+            20001,
+            "tcp",
+            None,
+            1,
+            None,
+            "direct",
+            "127.0.0.1",
+            80,
+            &[],
+            "first",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &RuleProxyProtocol::default(),
+        )
+        .await
+        .unwrap();
+    let r2 = db
+        .create_rule_full(
+            "r2",
+            2,
+            20002,
+            "tcp",
+            None,
+            1,
+            None,
+            "direct",
+            "127.0.0.1",
+            81,
+            &[],
+            "first",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &RuleProxyProtocol::default(),
+        )
+        .await
+        .unwrap();
+    let r3 = db
+        .create_rule_full(
+            "r3",
+            1,
+            20003,
+            "tcp",
+            None,
+            1,
+            None,
+            "direct",
+            "127.0.0.1",
+            82,
+            &[],
+            "first",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &RuleProxyProtocol::default(),
+        )
+        .await
+        .unwrap();
+
+    // Feed out-of-order + duplicate rule_ids sharing owner 1 alongside owner 2.
+    let res = db
+        .apply_traffic_batch_with_id(
+            1,
+            Some("batch-coalesce-1"),
+            None,
+            &[
+                TrafficEntry {
+                    rule_id: r3,
+                    upload: 300,
+                    download: 700,
+                },
+                TrafficEntry {
+                    rule_id: r1,
+                    upload: 100,
+                    download: 200,
+                },
+                TrafficEntry {
+                    rule_id: r2,
+                    upload: 50,
+                    download: 150,
+                },
+                TrafficEntry {
+                    rule_id: r1,
+                    upload: 400,
+                    download: 300,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(res, vec![TrafficEntryResult::Ok]);
+
+    assert_eq!(
+        db.find_rule_by_id(r1, &ResourceScope::All)
+            .await
+            .unwrap()
+            .unwrap()
+            .traffic_used,
+        1000
+    );
+    assert_eq!(
+        db.find_rule_by_id(r2, &ResourceScope::All)
+            .await
+            .unwrap()
+            .unwrap()
+            .traffic_used,
+        200
+    );
+    assert_eq!(
+        db.find_rule_by_id(r3, &ResourceScope::All)
+            .await
+            .unwrap()
+            .unwrap()
+            .traffic_used,
+        1000
+    );
+    assert_eq!(
+        UserRepository::find_by_id(&db, 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .traffic_used,
+        2000
+    );
+    assert_eq!(
+        UserRepository::find_by_id(&db, 2)
+            .await
+            .unwrap()
+            .unwrap()
+            .traffic_used,
+        200
+    );
 }
